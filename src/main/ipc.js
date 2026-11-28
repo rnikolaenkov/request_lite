@@ -1,9 +1,10 @@
 // Регистрация IPC-каналов. Renderer общается с main только через эти ручки
 // (см. src/preload/index.js). Префиксы: projects:*, requests:*, environments:*,
-// settings:*, http:*, postman:*, data:*, clipboard:*, mcp:*, mocks:*.
+// settings:*, http:*, postman:*, bruno:*, data:*, clipboard:*, mcp:*, mocks:*.
 // Push-каналы: menu:* (из меню), mocks:log (запись журнала мок-сервера).
 import { app, clipboard, dialog, ipcMain, shell } from 'electron'
-import { readFile } from 'node:fs/promises'
+import { basename, join } from 'node:path'
+import { readdir, readFile } from 'node:fs/promises'
 import * as storage from './storage.js'
 import { sendRequest, cancelRequest } from './http.js'
 import { getMcpStatus, applyMcpConfig } from './mcp.js'
@@ -20,6 +21,24 @@ import {
 // Открывает папку хранилища в системном файловом менеджере (используется и меню).
 export function openStorageFolder() {
   return shell.openPath(storage.getStorageRoot())
+}
+
+// Рекурсивное чтение коллекции Bruno: .bru-файлы + bruno.json, пути — относительные
+// («/»-разделитель), обход отсортирован (readdir-порядок не гарантирован). folder.bru —
+// метаданные папки, не запрос — не отдаётся; скрытые каталоги пропускаются.
+async function readBrunoFiles(dir, rel = '') {
+  const entries = await readdir(join(dir, rel), { withFileTypes: true })
+  const files = []
+  for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    if (entry.isDirectory()) {
+      if (entry.name.startsWith('.')) continue
+      files.push(...(await readBrunoFiles(dir, rel ? `${rel}/${entry.name}` : entry.name)))
+    } else if (entry.name === 'bruno.json' || (entry.name.endsWith('.bru') && entry.name !== 'folder.bru')) {
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name
+      files.push({ path: relPath, content: await readFile(join(dir, relPath), 'utf8') })
+    }
+  }
+  return files
 }
 
 export function registerIpc(getMainWindow = () => null) {
@@ -44,6 +63,19 @@ export function registerIpc(getMainWindow = () => null) {
       return { ok: true, content }
     } catch (err) {
       return { ok: false, error: `Не удалось прочитать файл: ${err.message}` }
+    }
+  })
+
+  // Выбор каталога коллекции Bruno + рекурсивное чтение .bru/bruno.json (диалог в main).
+  ipcMain.handle('bruno:pickAndRead', async () => {
+    const result = await dialog.showOpenDialog({ properties: ['openDirectory'] })
+    if (result.canceled || !result.filePaths.length) return { ok: false, cancelled: true }
+    const dir = result.filePaths[0]
+    try {
+      const files = await readBrunoFiles(dir)
+      return { ok: true, name: basename(dir), files }
+    } catch (err) {
+      return { ok: false, error: `Не удалось прочитать каталог: ${err.message}` }
     }
   })
 

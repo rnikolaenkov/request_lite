@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, provide, ref } from 'vue'
 import { parseCollection } from './lib/postman.js'
+import { parseBrunoCollection } from './lib/bruno.js'
 import { useEnvironmentsStore } from './stores/environments.js'
 import { useMocksStore } from './stores/mocks.js'
 import { useProjectsStore } from './stores/projects.js'
@@ -32,7 +33,7 @@ async function importPostman() {
   const picked = await window.api.postman.pickAndRead()
   if (!picked.ok) {
     if (picked.error) {
-      await dialog.value.alert({ title: 'Импорт коллекции', message: picked.error })
+      await alertImport(picked.error)
     }
     return // отмена выбора файла — ничего не делаем
   }
@@ -40,10 +41,35 @@ async function importPostman() {
   try {
     parsed = parseCollection(picked.content)
   } catch (err) {
-    await dialog.value.alert({ title: 'Импорт коллекции', message: err?.message ?? 'Не удалось разобрать файл' })
+    await alertImport(err?.message ?? 'Не удалось разобрать файл')
     return
   }
   await projects.importCollection({ name: parsed.name, requests: parsed.requests, variables: parsed.variables })
+  await environments.load(projects.activeProjectId)
+}
+
+// Подача ошибки импорта (чтение/разбор) — общая для Postman и Bruno.
+async function alertImport(message) {
+  await dialog.value.alert({ title: 'Импорт коллекции', message })
+}
+
+// Импорт коллекции Bruno: выбор каталога (чтение в main) → парсинг → bulk-импорт.
+async function importBruno() {
+  const picked = await window.api.bruno.pickAndRead()
+  if (!picked.ok) {
+    if (picked.error) {
+      await alertImport(picked.error)
+    }
+    return // отмена выбора каталога — ничего не делаем
+  }
+  let parsed
+  try {
+    parsed = parseBrunoCollection({ name: picked.name, files: picked.files })
+  } catch (err) {
+    await alertImport(err?.message ?? 'Не удалось разобрать коллекцию')
+    return
+  }
+  await projects.importCollection({ name: parsed.name, requests: parsed.requests, environments: parsed.environments })
   await environments.load(projects.activeProjectId)
 }
 
@@ -62,6 +88,7 @@ onMounted(async () => {
     if (action === 'save-request') tabs.saveActiveViaDialog(dialog.value)
     if (action === 'import-curl') curlImportVisible.value = true
     if (action === 'import-postman') importPostman()
+    if (action === 'import-bruno') importBruno()
     if (action === 'settings') settingsVisible.value = true
     if (action === 'about') aboutVisible.value = true
   })

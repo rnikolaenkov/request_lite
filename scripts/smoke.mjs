@@ -16,6 +16,7 @@ const variables = await import('../src/renderer/src/lib/variables.js')
 const curl = await import('../src/renderer/src/lib/curl.js')
 const snippets = await import('../src/renderer/src/lib/snippets.js')
 const postman = await import('../src/renderer/src/lib/postman.js')
+const bruno = await import('../src/renderer/src/lib/bruno.js')
 const mcp = await import('../src/main/mcp.js')
 const mock = await import('../src/main/mock.js')
 
@@ -611,6 +612,394 @@ try {
       assert.equal(onDisk.requests[0].name, 'Auth / OAuth / Token')
       await assert.rejects(() => storage.importCollection({ name: '   ' }), /пустым/)
     })
+
+  // --- Bruno-импорт: fixture + parseBrunoCollection (lib/bruno.js) ---
+
+  // Fixture: корень (seq-порядок + запрос без seq), вложенные папки, folder.bru,
+  // все тела (json с вложенными скобками, text, xml, form, multipart, graphql),
+  // auth (bearer/apikey/query/oauth2), env-файлы с vars:secret (блочная и списочная формы).
+  const FIXTURE_BRUNO_FILES = [
+    {
+      path: 'bruno.json',
+      content: JSON.stringify({ version: '1', name: 'Bruno Demo', type: 'collection' })
+    },
+    {
+      path: 'alpha.bru',
+      content: [
+        'meta {',
+        '  name: Alpha',
+        '  type: http',
+        '  seq: 1',
+        '}',
+        '',
+        'get {',
+        '  url: {{baseUrl}}/alpha',
+        '  body: none',
+        '  auth: none',
+        '}',
+        '',
+        'params:query {',
+        '  page: 2',
+        '  ~debug: 1',
+        '}',
+        '',
+        'headers {',
+        "  @description('''Bearer token obtained after login. Expires in 24 hours.''')",
+        '  Accept: application/json',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'omega.bru',
+      content: [
+        'meta {',
+        '  name: Omega',
+        '  type: http',
+        '  seq: 2',
+        '}',
+        '',
+        'post {',
+        '  url: {{baseUrl}}/echo',
+        '  body: json',
+        '  auth: bearer',
+        '}',
+        '',
+        'auth:bearer {',
+        '  token: {{jwt_token}}',
+        '}',
+        '',
+        'body:json {',
+        '  {',
+        '    "deep": {',
+        '      "inner": 1',
+        '    }',
+        '  }',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'zeta.bru',
+      content: [
+        'meta {',
+        '  name: Zeta',
+        '  type: http',
+        '}',
+        '',
+        'get {',
+        '  url: {{baseUrl}}/ping',
+        '  body: none',
+        '  auth: none',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'Auth/upload.bru',
+      content: [
+        'meta {',
+        '  name: upload',
+        '  type: http',
+        '  seq: 2',
+        '}',
+        '',
+        'post {',
+        '  url: {{baseUrl}}/upload',
+        '  body: multipartForm',
+        '  auth: oauth2',
+        '}',
+        '',
+        'body:multipartForm {',
+        '  photo: @/tmp/p.png',
+        '  note: hi',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'Auth/folder.bru',
+      content: [
+        'meta {',
+        '  name: Auth',
+        '}',
+        '',
+        'script:pre-request {',
+        '  bru.setVar("x", 1);',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'Auth/OAuth/token.bru',
+      content: [
+        'meta {',
+        '  name: Token',
+        '  type: http',
+        '  seq: 1',
+        '}',
+        '',
+        'post {',
+        '  url: {{baseUrl}}/token',
+        '  body: formUrlEncoded',
+        '  auth: apikey',
+        '}',
+        '',
+        'params:path {',
+        '  userId: 13',
+        '}',
+        '',
+        'auth:apikey {',
+        '  key: X-API-Key',
+        '  value: secret',
+        '  placement: queryparams',
+        '}',
+        '',
+        'body:form {',
+        '  grant: creds',
+        '  ~legacy: 1',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'Graph/ql.bru',
+      content: [
+        'meta {',
+        '  name: ql',
+        '  type: graphql',
+        '  seq: 1',
+        '}',
+        '',
+        'post {',
+        '  url: {{baseUrl}}/graphql',
+        '  body: graphql',
+        '}',
+        '',
+        'body:graphql {',
+        '  {',
+        '    launchesPast {',
+        '      launch_success',
+        '    }',
+        '  }',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'Lib/text.bru',
+      content: [
+        'meta {',
+        '  name: text',
+        '  type: http',
+        '  seq: 1',
+        '}',
+        '',
+        'post {',
+        '  url: {{baseUrl}}/text',
+        '  body: text',
+        '}',
+        '',
+        'body:text {',
+        '  просто текст',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'Lib/xml.bru',
+      content: [
+        'meta {',
+        '  name: xml',
+        '  type: http',
+        '  seq: 2',
+        '}',
+        '',
+        'post {',
+        '  url: {{baseUrl}}/xml',
+        '  body: xml',
+        '}',
+        '',
+        'body:xml {',
+        '  <name>John</name>',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'environments/Dev.bru',
+      content: [
+        'vars {',
+        '  baseUrl: http://dev.local',
+        '  apiKey: dev-123',
+        '}',
+        '',
+        'vars:secret {',
+        '  password: supersecret',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'environments/Prod.bru',
+      content: [
+        'vars {',
+        '  baseUrl: http://prod.local',
+        '}',
+        '',
+        'vars:secret [',
+        '  apiKey',
+        ']'
+      ].join('\n')
+    }
+  ]
+
+  await check('parseBrunoCollection: типичная коллекция → имя из bruno.json, порядок обхода', () => {
+    const result = bruno.parseBrunoCollection({ name: 'Из Каталога', files: FIXTURE_BRUNO_FILES })
+    assert.equal(result.name, 'Bruno Demo', 'имя из bruno.json перекрывает имя каталога')
+    assert.equal(result.requests.length, 8)
+    assert.deepEqual(
+      result.requests.map((r) => r.name),
+      ['Alpha', 'Omega', 'Zeta', 'Auth / upload', 'Auth / OAuth / Token', 'Graph / ql', 'Lib / text', 'Lib / xml'],
+      'корень по seq (без seq — по имени файла), затем подпапки по алфавиту'
+    )
+  })
+
+  await check('parseBrunoCollection: сканер блоков — вложенные скобки в json-теле', () => {
+    const { requests } = bruno.parseBrunoCollection({ name: 'X', files: FIXTURE_BRUNO_FILES })
+    const omega = requests[1]
+    assert.equal(omega.method, 'POST')
+    assert.equal(omega.body.type, 'json')
+    assert.equal(omega.body.json, '{\n    "deep": {\n      "inner": 1\n    }\n  }', 'тело как есть, скобки не сломали разбор')
+  })
+
+  await check('parseBrunoCollection: ~disabled, аннотации @description, params:path игнорируется', () => {
+    const { requests } = bruno.parseBrunoCollection({ name: 'X', files: FIXTURE_BRUNO_FILES })
+    const alpha = requests[0]
+    assert.equal(alpha.method, 'GET')
+    assert.equal(alpha.params.length, 2)
+    assert.equal(alpha.params[0].key, 'page')
+    assert.equal(alpha.params[0].enabled, true)
+    assert.equal(alpha.params[1].key, 'debug', '~ → ключ без тильды')
+    assert.equal(alpha.params[1].enabled, false, 'disabled → снятая галочка')
+    assert.equal(alpha.headers.length, 1, '@description не попадает в таблицу')
+    assert.equal(alpha.headers[0].key, 'Accept')
+    assert.equal(alpha.headers[0].value, 'application/json')
+    const token = requests.find((r) => r.name === 'Auth / OAuth / Token')
+    assert.equal(token.params.length, 0, 'params:path не переносится')
+  })
+
+  await check('parseBrunoCollection: тела form/multipart/text/xml/graphql', () => {
+    const { requests } = bruno.parseBrunoCollection({ name: 'X', files: FIXTURE_BRUNO_FILES })
+    const token = requests.find((r) => r.name === 'Auth / OAuth / Token')
+    assert.equal(token.body.type, 'urlencoded', 'body:form → urlencoded')
+    assert.deepEqual(token.body.urlencoded.map((r) => r.key), ['grant', 'legacy'])
+    assert.equal(token.body.urlencoded[1].enabled, false)
+    const upload = requests.find((r) => r.name === 'Auth / upload')
+    assert.equal(upload.body.type, 'form-data', 'body:multipartForm → form-data')
+    assert.equal(upload.body.form[0].key, 'photo')
+    assert.equal(upload.body.form[0].value, '@/tmp/p.png', 'файл-поле → литерал @путь')
+    const ql = requests.find((r) => r.name === 'Graph / ql')
+    assert.equal(ql.body.type, 'none', 'graphql → тело none')
+    const text = requests.find((r) => r.name === 'Lib / text')
+    assert.equal(text.body.type, 'text')
+    assert.equal(text.body.text, 'просто текст')
+    const xml = requests.find((r) => r.name === 'Lib / xml')
+    assert.equal(xml.body.type, 'text', 'body:xml → текст как есть')
+    assert.equal(xml.body.text, '<name>John</name>')
+  })
+
+  await check('parseBrunoCollection: auth bearer/apikey(query)/oauth2→none', () => {
+    const { requests } = bruno.parseBrunoCollection({ name: 'X', files: FIXTURE_BRUNO_FILES })
+    const omega = requests[1]
+    assert.deepEqual(omega.auth, { type: 'bearer', token: '{{jwt_token}}' })
+    const token = requests.find((r) => r.name === 'Auth / OAuth / Token')
+    assert.equal(token.auth.type, 'apikey')
+    assert.equal(token.auth.key, 'X-API-Key')
+    assert.equal(token.auth.value, 'secret')
+    assert.equal(token.auth.placement, 'query', 'queryparams → query')
+    const upload = requests.find((r) => r.name === 'Auth / upload')
+    assert.equal(upload.auth.type, 'none', 'oauth2 → none')
+    const alpha = requests[0]
+    assert.deepEqual(alpha.auth, { type: 'none' })
+  })
+
+  await check('parseBrunoCollection: env-файлы → окружения, secret — disabled без значения', () => {
+    const result = bruno.parseBrunoCollection({ name: 'X', files: FIXTURE_BRUNO_FILES })
+    assert.deepEqual(result.environments.map((e) => e.name), ['Dev', 'Prod'], 'по имени файла')
+    const dev = result.environments[0]
+    assert.deepEqual(dev.variables.map((v) => v.key), ['baseUrl', 'apiKey', 'password'])
+    assert.equal(dev.variables[0].value, 'http://dev.local')
+    assert.equal(dev.variables[0].enabled, true)
+    assert.equal(dev.variables[2].enabled, false, 'секрет отключён')
+    assert.equal(dev.variables[2].value, '', 'значение секрета Bruno не хранит в файле')
+    const prod = result.environments[1]
+    assert.deepEqual(prod.variables.map((v) => v.key), ['baseUrl', 'apiKey'], 'списочная форма vars:secret')
+    assert.equal(prod.variables[1].enabled, false)
+    assert.equal(prod.variables[1].value, '')
+  })
+
+  await check('parseBrunoCollection: без bruno.json имя берётся из каталога', () => {
+    const result = bruno.parseBrunoCollection({
+      name: 'Из Каталога',
+      files: FIXTURE_BRUNO_FILES.filter((f) => f.path !== 'bruno.json')
+    })
+    assert.equal(result.name, 'Из Каталога')
+    assert.equal(result.requests.length, 8)
+  })
+
+  await check('parseBrunoCollection: ошибки — битый .bru, битый bruno.json, каталог без запросов', () => {
+    assert.throws(
+      () =>
+        bruno.parseBrunoCollection({
+          name: 'X',
+          files: [...FIXTURE_BRUNO_FILES, { path: 'broken.bru', content: 'meta {\n  name: Битый\n}' }]
+        }),
+      /broken\.bru/,
+      '.bru без блока метода — ошибка с именем файла'
+    )
+    assert.throws(
+      () => bruno.parseBrunoCollection({ name: 'X', files: [{ path: 'bruno.json', content: '{ это не json' }] }),
+      /bruno\.json повреждён/
+    )
+    assert.throws(
+      () => bruno.parseBrunoCollection({ name: 'X', files: [] }),
+      /Не похоже на коллекцию Bruno/,
+      'каталог без .bru-файлов — понятная ошибка'
+    )
+    assert.throws(
+      () => bruno.parseBrunoCollection({ name: 'X', files: [{ path: 'environments/Dev.bru', content: 'vars {}' }] }),
+      /Не похоже на коллекцию Bruno/,
+      'каталог только с env — нет запросов'
+    )
+  })
+
+  // --- Bruno-импорт: bulk-хранилище с несколькими окружениями (importCollection) ---
+
+  await check('importCollection: environments[] → несколько окружений, активное первое', async () => {
+    const parsed = bruno.parseBrunoCollection({ name: 'Bruno Demo', files: FIXTURE_BRUNO_FILES })
+    const project = await storage.importCollection({
+      name: parsed.name,
+      requests: parsed.requests,
+      environments: parsed.environments
+    })
+    assert.equal(project.name, 'Bruno Demo')
+    const projects = await storage.listProjects()
+    assert.ok(projects.some((p) => p.id === project.id), 'проект в индексе')
+    const onDisk = await storage.getProject(project.id)
+    assert.equal(onDisk.requests.length, 8)
+    assert.equal(onDisk.environments.length, 2)
+    assert.equal(onDisk.environments[0].name, 'Dev')
+    assert.equal(onDisk.environments[1].name, 'Prod')
+    assert.equal(onDisk.activeEnvId, onDisk.environments[0].id, 'активно первое окружение')
+    const secret = onDisk.environments[0].variables.find((v) => v.key === 'password')
+    assert.equal(secret.enabled, false, 'секрет — disabled строка на диске')
+    assert.equal(secret.value, '')
+  })
+
+  await check('importCollection: пустое environments[] → прежнее поведение (одно окружение из variables)', async () => {
+    const project = await storage.importCollection({
+      name: 'Solo',
+      requests: [],
+      environments: [],
+      variables: [{ id: 'v1', key: 'baseUrl', value: 'http://x' }]
+    })
+    const onDisk = await storage.getProject(project.id)
+    assert.equal(onDisk.environments.length, 1)
+    assert.equal(onDisk.environments[0].name, 'Solo')
+    assert.equal(onDisk.environments[0].variables[0].key, 'baseUrl')
+    assert.equal(onDisk.activeEnvId, onDisk.environments[0].id)
+  })
 
   // --- Окружения проекта: save/list/setActive/delete ---
   const envProject = await storage.createProject('Хранилище окружений')
