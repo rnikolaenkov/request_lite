@@ -223,24 +223,30 @@ export async function setProjectPinned(id, pinned) {
   })
 }
 
-// Bulk-импорт коллекции Postman: проект в индексе + файл проекта
-// (requests[] + окружение с именем коллекции + activeEnvId) атомарными записями.
-export async function importCollection({ name, requests, variables }) {
+// Bulk-импорт коллекции: проект в индексе + файл проекта
+// (requests[] + окружения + activeEnvId) атомарными записями.
+// Окружения: environments[] (Bruno — env-файлы как отдельные окружения, активным
+// становится первое); без него или пустое — прежнее поведение: одно окружение
+// с именем проекта из variables (Postman-путь).
+export async function importCollection({ name, requests, variables, environments }) {
   const trimmed = String(name ?? '').trim()
   if (!trimmed) throw new Error('Имя проекта не может быть пустым')
   await ensureDirs()
   const now = new Date().toISOString()
   const project = { id: randomUUID(), name: trimmed, createdAt: now, updatedAt: now, locked: false, pinned: false }
-  const environment = {
+  const envList = (Array.isArray(environments) && environments.length
+    ? environments
+    : [{ name: trimmed, variables: variables ?? [] }
+  ]).map((env) => ({
     id: randomUUID(),
-    name: trimmed,
-    variables: (variables ?? []).map((v) => ({
+    name: String(env?.name ?? '').trim() || trimmed,
+    variables: (env?.variables ?? []).map((v) => ({
       id: String(v.id ?? randomUUID()),
       key: String(v.key ?? ''),
       value: String(v.value ?? ''),
       enabled: v.enabled !== false
     }))
-  }
+  }))
   const records = (requests ?? []).map((r) => ({
     id: String(r.id ?? randomUUID()),
     name: String(r.name ?? '').trim() || 'Imported Request',
@@ -257,8 +263,8 @@ export async function importCollection({ name, requests, variables }) {
   await mutateJsonFile(indexPath(), [], (projects) => ({ next: [...projects, project], result: project }))
   await writeJsonAtomic(projectPath(project.id), {
     requests: records,
-    environments: [environment],
-    activeEnvId: environment.id
+    environments: envList,
+    activeEnvId: envList[0].id
   })
   return project
 }

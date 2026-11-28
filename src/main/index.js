@@ -70,6 +70,10 @@ function buildMenu() {
           click: () => mainWindow?.webContents.send('menu:import-postman')
         },
         {
+          label: 'Импорт коллекции Bruno',
+          click: () => mainWindow?.webContents.send('menu:import-bruno')
+        },
+        {
           label: 'Настройки',
           accelerator: 'CmdOrCtrl+,',
           click: () => mainWindow?.webContents.send('menu:settings')
