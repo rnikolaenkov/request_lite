@@ -24,6 +24,9 @@ const api = {
   bruno: {
     pickAndRead: () => ipcRenderer.invoke('bruno:pickAndRead')
   },
+  export: {
+    saveHurl: ({ name, content }) => ipcRenderer.invoke('export:saveHurl', { name, content })
+  },
   shell: {
     openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url)
   },
@@ -98,6 +101,7 @@ const api = {
     ipcRenderer.on('menu:import-curl', () => callback('import-curl'))
     ipcRenderer.on('menu:import-postman', () => callback('import-postman'))
     ipcRenderer.on('menu:import-bruno', () => callback('import-bruno'))
+    ipcRenderer.on('menu:export-hurl', () => callback('export-hurl'))
     ipcRenderer.on('menu:settings', () => callback('settings'))
     ipcRenderer.on('menu:about', () => callback('about'))
   },

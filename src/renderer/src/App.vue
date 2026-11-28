@@ -2,9 +2,11 @@
 import { onMounted, provide, ref } from 'vue'
 import { parseCollection } from './lib/postman.js'
 import { parseBrunoCollection } from './lib/bruno.js'
+import { generateHurlFile } from './lib/hurl.js'
 import { useEnvironmentsStore } from './stores/environments.js'
 import { useMocksStore } from './stores/mocks.js'
 import { useProjectsStore } from './stores/projects.js'
+import { useRequestsStore } from './stores/requests.js'
 import { useTabsStore } from './stores/tabs.js'
 import { useUiStore } from './stores/ui.js'
 import Toolbar from './components/Toolbar.vue'
@@ -19,6 +21,7 @@ import AboutDialog from './components/AboutDialog.vue'
 import SettingsPage from './components/SettingsPage.vue'
 
 const projects = useProjectsStore()
+const requests = useRequestsStore()
 const tabs = useTabsStore()
 const environments = useEnvironmentsStore()
 const mocks = useMocksStore()
@@ -73,6 +76,25 @@ async function importBruno() {
   await environments.load(projects.activeProjectId)
 }
 
+// Экспорт коллекции активного проекта в .hurl: снимки запросов → генерация → save-диалог.
+// Пустой проект валиден (файл только с шапкой); отмена диалога — тишина.
+async function exportHurl() {
+  const project = projects.activeProject
+  if (!project) return
+  let content
+  try {
+    await requests.load(project.id)
+    content = generateHurlFile({ name: project.name, requests: requests.items })
+  } catch (err) {
+    await dialog.value.alert({ title: 'Экспорт коллекции в Hurl', message: err?.message ?? 'Не удалось прочитать запросы проекта' })
+    return
+  }
+  const saved = await window.api.export.saveHurl({ name: project.name, content })
+  if (!saved.ok && saved.error) {
+    await dialog.value.alert({ title: 'Экспорт коллекции в Hurl', message: saved.error })
+  }
+}
+
 // Диалог доступен вложенным компонентам (переименование/удаление проектов в сайдбаре).
 provide('dialog', dialog)
 
@@ -89,6 +111,7 @@ onMounted(async () => {
     if (action === 'import-curl') curlImportVisible.value = true
     if (action === 'import-postman') importPostman()
     if (action === 'import-bruno') importBruno()
+    if (action === 'export-hurl') exportHurl()
     if (action === 'settings') settingsVisible.value = true
     if (action === 'about') aboutVisible.value = true
   })

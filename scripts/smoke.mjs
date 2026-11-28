@@ -17,6 +17,7 @@ const curl = await import('../src/renderer/src/lib/curl.js')
 const snippets = await import('../src/renderer/src/lib/snippets.js')
 const postman = await import('../src/renderer/src/lib/postman.js')
 const bruno = await import('../src/renderer/src/lib/bruno.js')
+const hurl = await import('../src/renderer/src/lib/hurl.js')
 const mcp = await import('../src/main/mcp.js')
 const mock = await import('../src/main/mock.js')
 
@@ -1725,6 +1726,132 @@ try {
       assert.equal(clientId.value, 'ab c&d', '--data-urlencode ↔ URLSearchParams кодирование согласовано')
       assert.equal(parsed.auth.type, 'basic')
       assert.equal(parsed.auth.password, 'pass word')
+    })
+
+    // --- Hurl-экспорт (lib/hurl.js) ---
+
+    const FIXTURE_HURL_REQUESTS = [
+      { id: 'r1', name: 'Вход', method: 'POST', url: '{{baseUrl}}/users',
+        params: [
+          { id: 'p1', key: 'page', value: '2', enabled: true },
+          { id: 'p2', key: 'debug', value: '1', enabled: false }
+        ],
+        headers: [
+          { id: 'h1', key: 'Accept', value: 'application/json', enabled: true },
+          { id: 'h2', key: 'X-Debug', value: '1', enabled: false },
+          { id: 'h3', key: 'X-Dup', value: 'first', enabled: true },
+          { id: 'h4', key: 'X-Dup', value: 'second', enabled: true }
+        ],
+        body: { type: 'json', json: '{"name":"{{name}}"}', form: [], urlencoded: [], text: '' },
+        auth: { type: 'bearer', token: '{{token}}' }, sslVerify: true },
+      { id: 'r2', name: 'Токен', method: 'POST', url: 'https://x.test/token',
+        params: [], headers: [],
+        body: { type: 'urlencoded', json: '', form: [], text: '', urlencoded: [
+          { id: 'u1', key: 'grant_type', value: 'client_credentials', enabled: true },
+          { id: 'u2', key: 'skip', value: 'x', enabled: false }
+        ] },
+        auth: { type: 'basic', username: 'user', password: 'p@ss' }, sslVerify: true },
+      { id: 'r3', name: 'Фото', method: 'POST', url: 'https://x.test/upload',
+        params: [], headers: [{ id: 'h1', key: 'X-Trace', value: 'abc', enabled: true }],
+        body: { type: 'form-data', json: '', text: '', urlencoded: [], form: [
+          { id: 'f1', key: 'photo', value: '@/tmp/p.png', enabled: true }
+        ] },
+        auth: { type: 'apikey', key: 'api_key', value: 'k-1', placement: 'query' }, sslVerify: false },
+      { id: 'r4', name: 'Пинг', method: 'GET', url: '{{baseUrl}}/ping',
+        params: [], headers: [],
+        body: { type: 'json', json: '{"x":1}', form: [], urlencoded: [], text: '' },
+        auth: { type: 'none' }, sslVerify: true },
+      { id: 'r5', name: 'Край', method: 'POST', url: 'https://x.test/edge',
+        params: [], headers: [],
+        body: { type: 'text', json: '', form: [], urlencoded: [], text: '# строка-комментарий\n[Headers]\nне секция' },
+        auth: { type: 'none' }, sslVerify: true }
+    ]
+
+    await check('generateHurlFile: шапка, порядок сайдбара, комментарии имён, пустой проект', () => {
+      const file = hurl.generateHurlFile({ name: 'API Demo', requests: FIXTURE_HURL_REQUESTS })
+      assert.ok(
+        file.startsWith('# API Demo — экспорт Request Lite\n# hurl --variable baseUrl=... <файл>.hurl\n# Hurl не считает HTTP-ошибки'),
+        'шапка: имя проекта, пример запуска, подсказка --test/--fail-on-error'
+      )
+      const indexes = ['Вход', 'Токен', 'Фото', 'Пинг', 'Край'].map((n) => file.indexOf(`# ${n}`))
+      for (let i = 1; i < indexes.length; i += 1) {
+        assert.ok(indexes[i - 1] < indexes[i], 'entry в порядке сайдбара, комментарий имени перед entry')
+      }
+      assert.ok(file.includes('POST {{baseUrl}}/users'), 'первая строка entry — МЕТОД URL')
+
+      const empty = hurl.generateHurlFile({ name: 'Пустой', requests: [] })
+      assert.ok(empty.startsWith('# Пустой — экспорт Request Lite'))
+      assert.ok(!/\n(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS) /m.test(empty), 'пустой проект — только шапка')
+    })
+
+    await check('generateHurlEntry: query/apikey-query в URL, [Headers] (авто Content-Type, дубли, выключенные), {{var}} литерально', () => {
+      const entry = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[0])
+      assert.ok(entry.startsWith('# Вход\nPOST {{baseUrl}}/users?page=2'), 'query из включённых params, выключенный пропущен')
+      assert.ok(entry.includes('{"name":"{{name}}"}'), 'json-тело инлайн, {{var}} литерально')
+      assert.ok(entry.indexOf('[Headers]') > entry.indexOf('{"name"'), '[Headers] после тела')
+      assert.ok(entry.includes('Content-Type: application/json'), 'авто Content-Type для json')
+      assert.ok(entry.includes('Accept: application/json'), 'пользовательский заголовок перенесён')
+      assert.ok(!entry.includes('X-Debug'), 'выключенный заголовок пропущен')
+      assert.ok(entry.includes('X-Dup: first') && entry.includes('X-Dup: second'), 'дубли заголовков повторяются')
+      assert.ok(entry.includes('Authorization: Bearer {{token}}'), 'bearer — заголовок, {{var}} литерально')
+
+      const query = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[2])
+      assert.ok(query.includes('https://x.test/upload?api_key=k-1'), 'apikey в query — в URL')
+      assert.ok(!query.includes('api_key: k-1'), 'apikey в query не попадает в [Headers]')
+    })
+
+    await check('generateHurlEntry: [FormParams], [MultipartFormData] @путь литералом, GET без тела', () => {
+      const form = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[1])
+      assert.ok(form.includes('[FormParams]\ngrant_type: client_credentials'), 'urlencoded → [FormParams]')
+      assert.ok(!form.includes('skip'), 'выключенная строка пропущена')
+
+      const multipart = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[2])
+      assert.ok(multipart.includes('[MultipartFormData]\nphoto: @/tmp/p.png'), 'form-data → [MultipartFormData], @путь литералом')
+
+      const getWithBody = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[3])
+      assert.ok(!getWithBody.includes('{"x":1}'), 'GET не несёт тела')
+      assert.ok(!getWithBody.includes('[Headers]'), 'GET без тела и своих заголовков — без Content-Type')
+    })
+
+    await check('generateHurlEntry: [BasicAuth], [Options] insecure, sslVerify true — без секции', () => {
+      const basic = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[1])
+      assert.ok(basic.includes('[BasicAuth]\nuser: p@ss'), 'basic → [BasicAuth]')
+      assert.ok(!basic.includes('[Options]'), 'sslVerify true — секции нет')
+
+      const insecure = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[2])
+      assert.ok(insecure.includes('[Options]\ninsecure: true'), 'sslVerify false → insecure: true')
+    })
+
+    await check('generateHurlEntry: краевые тела — строки # и [Headers] в тексте выводятся как есть (characterize)', () => {
+      const edge = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[4])
+      assert.ok(edge.includes('# строка-комментарий\n[Headers]\nне секция'), 'тело сырой строкой без экранирования')
+    })
+
+    // Characterize: точный вывод файла на одном entry — порядок строк entry стабилен
+    // (шапка → # имя → МЕТОД URL → тело → [Headers] → [BasicAuth] → [Options]).
+    await check('generateHurlFile: characterize — точный вывод файла на одном entry', () => {
+      const snapshot = { id: 'r1', name: 'Вход', method: 'POST', url: '{{baseUrl}}/users',
+        params: [{ id: 'p1', key: 'page', value: '2', enabled: true }],
+        headers: [{ id: 'h1', key: 'X-Note', value: "it's fine", enabled: true }],
+        body: { type: 'json', json: '{"name":"Ann"}', form: [], urlencoded: [], text: '' },
+        auth: { type: 'bearer', token: 't-1' }, sslVerify: true }
+      assert.equal(
+        hurl.generateHurlFile({ name: 'Demo', requests: [snapshot] }),
+        [
+          '# Demo — экспорт Request Lite',
+          '# hurl --variable baseUrl=... <файл>.hurl',
+          '# Hurl не считает HTTP-ошибки провалом по умолчанию — для CI используйте --test или --fail-on-error',
+          '',
+          '# Вход',
+          'POST {{baseUrl}}/users?page=2',
+          '{"name":"Ann"}',
+          '[Headers]',
+          'Content-Type: application/json',
+          'Authorization: Bearer t-1',
+          "X-Note: it's fine",
+          ''
+        ].join('\n')
+      )
     })
 
     // --- Сниппеты кода (lib/snippets.js) ---
