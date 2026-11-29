@@ -1,10 +1,10 @@
 // Регистрация IPC-каналов. Renderer общается с main только через эти ручки
 // (см. src/preload/index.js). Префиксы: projects:*, requests:*, environments:*,
-// settings:*, http:*, postman:*, bruno:*, data:*, clipboard:*, mcp:*, mocks:*.
+// settings:*, http:*, postman:*, bruno:*, export:*, data:*, clipboard:*, mcp:*, mocks:*.
 // Push-каналы: menu:* (из меню), mocks:log (запись журнала мок-сервера).
 import { app, clipboard, dialog, ipcMain, shell } from 'electron'
 import { basename, join } from 'node:path'
-import { readdir, readFile } from 'node:fs/promises'
+import { readdir, readFile, writeFile } from 'node:fs/promises'
 import * as storage from './storage.js'
 import { sendRequest, cancelRequest } from './http.js'
 import { getMcpStatus, applyMcpConfig } from './mcp.js'
@@ -76,6 +76,21 @@ export function registerIpc(getMainWindow = () => null) {
       return { ok: true, name: basename(dir), files }
     } catch (err) {
       return { ok: false, error: `Не удалось прочитать каталог: ${err.message}` }
+    }
+  })
+
+  // Сохранение .hurl-файла: диалог save-as в main + запись (renderer без Node).
+  ipcMain.handle('export:saveHurl', async (_event, { name, content }) => {
+    const result = await dialog.showSaveDialog({
+      defaultPath: `${String(name ?? 'Коллекция')}.hurl`,
+      filters: [{ name: 'Hurl', extensions: ['hurl'] }]
+    })
+    if (result.canceled || !result.filePath) return { ok: false, cancelled: true }
+    try {
+      await writeFile(result.filePath, String(content ?? ''), 'utf8')
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: `Не удалось сохранить файл: ${err.message}` }
     }
   })
 
