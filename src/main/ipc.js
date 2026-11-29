@@ -190,6 +190,14 @@ export function registerIpc(getMainWindow = () => null) {
     return true
   })
 
+  // Выбор файла для файловой строки form-data: нативный диалог в main, renderer
+  // получает только путь — содержимое не проходит через IPC (читает http.js при отправке).
+  ipcMain.handle('http:pickFile', async () => {
+    const result = await dialog.showOpenDialog({ properties: ['openFile'] })
+    if (result.canceled || !result.filePaths.length) return { canceled: true, path: null }
+    return { canceled: false, path: result.filePaths[0] }
+  })
+
   // Мок-сервер: CRUD мок-проектов (без locked/pinned — осознанное ограничение v1).
   ipcMain.handle('mocks:listProjects', () => storage.listMockProjects())
   ipcMain.handle('mocks:createProject', (_event, name) => storage.createMockProject(name))

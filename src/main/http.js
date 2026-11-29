@@ -2,6 +2,8 @@
 // renderer не выполняет сетевых запросов, а присылает снимок запроса через IPC.
 // Модуль не зависит от Electron — smoke-тесты (scripts/smoke.mjs) гоняют его в чистом Node.
 import { randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { basename } from 'node:path'
 // Agent и fetch из одного пакета: интерфейс Dispatcher у undici из node_modules
 // несовместим с fetch, встроенным в Node (другая версия внутреннего undici).
 // Пакетный путь используется ТОЛЬКО для https с выключенной проверкой сертификата:
@@ -50,25 +52,68 @@ function userHasHeader(snapshot, name) {
   return activeRows(snapshot?.headers).some((h) => String(h.key).toLowerCase() === lower)
 }
 
-// Тело form-data как multipart/form-data: текстовые пары, файлы не поддерживаются.
-function buildMultipart(rows) {
-  const boundary = `----postmanlite${randomUUID()}`
-  const parts = []
-  for (const row of activeRows(rows)) {
-    parts.push(
-      `--${boundary}\r\n` +
-        `Content-Disposition: form-data; name="${row.key}"\r\n` +
-        `\r\n` +
-        `${row.value ?? ''}\r\n`
-    )
-  }
-  parts.push(`--${boundary}--\r\n`)
-  return { boundary, body: parts.join('') }
+// Экранирование значения в Content-Disposition: `"` и `\` — бэкслэш-экранирование
+// (RFC 7578 §4.2), не-ASCII — UTF-8 литералом. Один помощник для текстовых и файловых частей.
+function contentDispositionValue(name) {
+  return String(name).replace(/(["\\])/g, '\\$1')
 }
 
-// Строит {url, method, headers, body} из снимка вкладки.
+// Чтение файловой части: понятные машинные коды вместо неопределённых сетевых ошибок.
+// Бросается до открытия сетевого соединения (сборка тела предшествует fetch).
+async function readFilePart(filePath) {
+  const path = String(filePath ?? '')
+  if (path === '') {
+    throw codedError('FILE_NOT_FOUND', 'Файл не выбран: пустой путь файловой строки form-data')
+  }
+  let data
+  try {
+    data = await readFile(path)
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      throw codedError('FILE_NOT_FOUND', `Файл не найден: ${path}`)
+    }
+    throw codedError('FILE_READ', `Файл не читается (${err?.code ?? 'ошибка'}): ${path}`)
+  }
+  return data
+}
+
+// Тело form-data как multipart/form-data: текстовые пары + файловые части
+// (строки с type: 'file', value — путь к файлу, читается в момент отправки).
+// Тело собирается побайтово — Buffer, бинарь файла проходит без искажений.
+async function buildMultipart(rows) {
+  const boundary = `----postmanlite${randomUUID()}`
+  const chunks = []
+  for (const row of activeRows(rows)) {
+    const isFile = row.type === 'file'
+    chunks.push(
+      Buffer.from(
+        `--${boundary}\r\n` +
+          `Content-Disposition: form-data; name="${contentDispositionValue(row.key)}"` +
+          (isFile ? `; filename="${contentDispositionValue(basename(String(row.value ?? '')))}"` : '') +
+          '\r\n' +
+          (isFile ? 'Content-Type: application/octet-stream\r\n' : '') +
+          '\r\n',
+        'utf8'
+      )
+    )
+    if (isFile) {
+      chunks.push(await readFilePart(row.value))
+      chunks.push(Buffer.from('\r\n', 'utf8'))
+    } else {
+      chunks.push(Buffer.from(`${row.value ?? ''}\r\n`, 'utf8'))
+    }
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'))
+  return { boundary, body: Buffer.concat(chunks) }
+}
+
+// Строит {url, method, headers, body} из снимка вкладки. Асинхронная: файловые части
+// form-data читаются с диска в момент сборки (ошибки — коды FILE_NOT_FOUND/FILE_READ,
+// до открытия сетевого соединения).
 // Auth и body конвертируются только здесь — «в момент отправки», не хранятся как заголовки.
-export function buildRequest(snapshot) {
+// GET/HEAD тело не несут (fetch отклонит) — материализация тела (и чтение файлов) пропускается,
+// авто Content-Type тоже не ставится (заголовок пользователя при этом отправляется как задан).
+export async function buildRequest(snapshot) {
   const method = String(snapshot?.method ?? 'GET').toUpperCase()
   const urlRaw = String(snapshot?.url ?? '').trim()
   if (!urlRaw) throw codedError('INVALID_URL', 'URL запроса пуст')
@@ -120,7 +165,10 @@ export function buildRequest(snapshot) {
   const bodyObj = snapshot.body ?? { type: 'none' }
   let body
   let contentType = null
-  switch (bodyObj.type) {
+  if (method === 'GET' || method === 'HEAD') {
+    body = undefined // GET/HEAD тело не несут — файлы с диска не читаем
+  } else
+    switch (bodyObj.type) {
     case 'json':
       body = String(bodyObj.json ?? '')
       contentType = 'application/json'
@@ -132,7 +180,7 @@ export function buildRequest(snapshot) {
       contentType = 'application/x-www-form-urlencoded'
       break
     case 'form-data': {
-      const multipart = buildMultipart(bodyObj.form)
+      const multipart = await buildMultipart(bodyObj.form)
       body = multipart.body
       contentType = `multipart/form-data; boundary=${multipart.boundary}`
       break
@@ -194,48 +242,63 @@ async function readBodyCapped(res, limit) {
 export async function sendRequest(snapshot, requestId, options = {}) {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const bodyLimit = options.bodyLimit ?? DEFAULT_BODY_LIMIT
-  const built = buildRequest(snapshot)
 
+  // Контроллер и таймер регистрируются ДО сборки тела: сборка теперь асинхронная
+  // (чтение файловых частей form-data), и cancelRequest, пришедший в этот момент,
+  // обязан сработать — иначе гонка с кнопкой отмены в UI.
   const controller = new AbortController()
   controllers.set(requestId, controller)
   const timer = setTimeout(() => controller.abort('timeout'), timeoutMs)
 
-  const init = {
-    method: built.method,
-    // fetch принимает пары [key, value], а не объекты {key, value} из buildRequest.
-    headers: built.headers.map((h) => [h.key, h.value]),
-    signal: controller.signal
-  }
-  // GET/HEAD не несут тела (fetch отклонит) — как в Postman, тело игнорируется.
-  if (built.body !== undefined && built.method !== 'GET' && built.method !== 'HEAD') {
-    init.body = built.body
-  }
-  // Выключенная проверка SSL касается только https: нужен undici-агент с
-  // rejectUnauthorized: false (одноразовый, вместе со своим fetch из того же пакета).
-  const isHttps = built.url.startsWith('https:')
-  let agent = null
-  let doFetch = fetch
-  if (snapshot.sslVerify === false && isHttps) {
-    agent = new Agent({ connect: { rejectUnauthorized: false } })
-    init.dispatcher = agent
-    doFetch = undiciFetch
-    // AbortSignal из Electron main не проходит brand-check undici, поэтому сигнал
-    // дублируем разрушением агента: сокет умирает — запрос прерывается гарантированно.
-    controller.signal.addEventListener('abort', () => agent?.destroy(), { once: true })
-  }
-
-  const startedAt = performance.now()
   try {
-    const res = await doFetch(built.url, init)
-    const { buffer, truncated } = await readBodyCapped(res, bodyLimit)
-    return {
-      status: res.status,
-      statusText: res.statusText,
-      timeMs: Math.round(performance.now() - startedAt),
-      size: buffer.byteLength,
-      headers: [...res.headers.entries()].map(([key, value]) => ({ key, value })),
-      body: new TextDecoder('utf-8', { fatal: false }).decode(buffer),
-      truncated
+    // Сборка тела (включая чтение файловых частей form-data). Кодированные ошибки
+    // INVALID_URL/FILE_NOT_FOUND/FILE_READ проходят через catch с сохранением кода.
+    const built = await buildRequest(snapshot)
+    // Отмена/таймаут, случившиеся во время сборки (fetch ещё не начался): сигнализируем сами —
+    // catch увидит aborted-сигнал и расклассирует по причине.
+    if (controller.signal.aborted) throw new Error('aborted-before-fetch')
+
+    const init = {
+      method: built.method,
+      // fetch принимает пары [key, value], а не объекты {key, value} из buildRequest.
+      headers: built.headers.map((h) => [h.key, h.value]),
+      signal: controller.signal
+    }
+    // GET/HEAD не несут тела (fetch отклонит) — как в Postman, тело игнорируется.
+    if (built.body !== undefined && built.method !== 'GET' && built.method !== 'HEAD') {
+      init.body = built.body
+    }
+    // Выключенная проверка SSL касается только https: нужен undici-агент с
+    // rejectUnauthorized: false (одноразовый, вместе со своим fetch из того же пакета).
+    const isHttps = built.url.startsWith('https:')
+    let agent = null
+    let doFetch = fetch
+    if (snapshot.sslVerify === false && isHttps) {
+      agent = new Agent({ connect: { rejectUnauthorized: false } })
+      init.dispatcher = agent
+      doFetch = undiciFetch
+      // AbortSignal из Electron main не проходит brand-check undici, поэтому сигнал
+      // дублируем разрушением агента: сокет умирает — запрос прерывается гарантированно.
+      controller.signal.addEventListener('abort', () => agent?.destroy(), { once: true })
+    }
+
+    const startedAt = performance.now()
+    try {
+      const res = await doFetch(built.url, init)
+      const { buffer, truncated } = await readBodyCapped(res, bodyLimit)
+      return {
+        status: res.status,
+        statusText: res.statusText,
+        timeMs: Math.round(performance.now() - startedAt),
+        size: buffer.byteLength,
+        headers: [...res.headers.entries()].map(([key, value]) => ({ key, value })),
+        body: new TextDecoder('utf-8', { fatal: false }).decode(buffer),
+        truncated
+      }
+    } finally {
+      // Одноразовый агент: закрываем без ожидания, чтобы не держать keep-alive соединения.
+      void agent?.close()
+      agent = null
     }
   } catch (err) {
     // Отмена/таймаут: надёжный признак — сам сигнал (Node может бросить и строку вместо Error
@@ -246,6 +309,9 @@ export async function sendRequest(snapshot, requestId, options = {}) {
       }
       throw codedError('ABORTED', 'Запрос отменён')
     }
+    // Кодированные ошибки сборки тела (INVALID_URL, FILE_NOT_FOUND, FILE_READ) —
+    // машинный код уже на входе, не переписываем его на NETWORK.
+    if (err?.code) throw err
     const cause = err.cause?.code
     if (cause && SSL_CODES.has(cause)) {
       throw codedError('SSL', `Ошибка SSL-сертификата (${cause}). Можно отключить проверку SSL в запросе.`)
@@ -257,8 +323,5 @@ export async function sendRequest(snapshot, requestId, options = {}) {
   } finally {
     clearTimeout(timer)
     controllers.delete(requestId)
-    // Одноразовый агент: закрываем без ожидания, чтобы не держать keep-alive соединения.
-    void agent?.close()
-    agent = null
   }
 }
