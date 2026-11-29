@@ -3,11 +3,15 @@
 // Автодобавляет пустую строку при вводе в последнюю — как в Postman.
 // Режим secretToggle (диалог окружений): дополнительный 🔑-переключатель строки —
 // флаг «секрет» маскирует значение в экспортах; в остальных таблицах поле не создаётся.
+// Режим fileToggle (form-data вкладки запроса): 📎-переключатель типа строки —
+// файловая строка хранит в value путь к файлу (выбор через диалог main), содержимое
+// файла никогда не попадает в снимок; в остальных таблицах поле type не создаётся.
 const props = defineProps({
   rows: { type: Array, required: true },
   keyPlaceholder: { type: String, default: 'Ключ' },
   valuePlaceholder: { type: String, default: 'Значение' },
-  secretToggle: { type: Boolean, default: false }
+  secretToggle: { type: Boolean, default: false },
+  fileToggle: { type: Boolean, default: false }
 })
 const emit = defineEmits(['update:rows'])
 
@@ -33,6 +37,21 @@ function updateRow(id, patch) {
   emit('update:rows', next)
 }
 
+// 📎: файловая строка ↔ текстовая. Текстовые строки поля type не имеют
+// (обратная совместимость со старым JSON); при возврате в текст путь сбрасывается.
+function toggleType(id) {
+  const row = props.rows.find((r) => r.id === id)
+  if (!row) return
+  updateRow(id, row.type === 'file' ? { type: undefined, value: '' } : { type: 'file' })
+}
+
+// Выбор файла для файловой строки: нативный диалог в main. Отмена диалога не меняет строку.
+async function pickFileFor(id) {
+  const result = await window.api.http.pickFile()
+  if (result?.canceled || !result?.path) return
+  updateRow(id, { value: result.path })
+}
+
 function removeRow(id) {
   emit('update:rows', props.rows.filter((row) => row.id !== id))
 }
@@ -44,7 +63,7 @@ function removeRow(id) {
       v-for="row in rows"
       :key="row.id"
       class="kv-row"
-      :class="{ disabled: !row.enabled, 'with-secret': secretToggle }"
+      :class="{ disabled: !row.enabled, 'with-secret': secretToggle, 'with-file': fileToggle }"
     >
       <input
         type="checkbox"
@@ -64,6 +83,17 @@ function removeRow(id) {
       >
         🔑
       </button>
+      <button
+        v-if="fileToggle"
+        type="button"
+        class="btn-icon kv-file-toggle"
+        :class="{ active: row.type === 'file' }"
+        :title="row.type === 'file' ? 'Файловая часть: путь в значении' : 'Сделать файловой частью'"
+        :aria-label="`Файловая часть ${row.key || 'строка'}`"
+        @click="toggleType(row.id)"
+      >
+        📎
+      </button>
       <input
         class="kv-key"
         type="text"
@@ -72,7 +102,18 @@ function removeRow(id) {
         spellcheck="false"
         @input="updateRow(row.id, { key: $event.target.value })"
       />
+      <button
+        v-if="fileToggle && row.type === 'file'"
+        type="button"
+        class="kv-file-value"
+        :title="row.value || 'Выбрать файл…'"
+        :aria-label="`Выбрать файл для ${row.key || 'строки'}`"
+        @click="pickFileFor(row.id)"
+      >
+        {{ row.value || 'Выбрать файл…' }}
+      </button>
       <input
+        v-else
         class="kv-value"
         type="text"
         :placeholder="valuePlaceholder"

@@ -93,7 +93,9 @@ const api = {
       ipcRenderer
         .invoke('http:request', { requestId, request, history })
         .then((result) => ({ requestId, ...result })),
-    cancel: (requestId) => ipcRenderer.invoke('http:cancel', requestId)
+    cancel: (requestId) => ipcRenderer.invoke('http:cancel', requestId),
+    // Выбор файла для файловой строки form-data (диалог в main): {canceled, path|null}
+    pickFile: () => ipcRenderer.invoke('http:pickFile')
   },
   onMenu: (callback) => {
     ipcRenderer.on('menu:new-project', () => callback('new-project'))

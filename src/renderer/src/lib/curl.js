@@ -251,7 +251,17 @@ export function parseCurl(text) {
     }
     body = { type: 'none', json: '', form: [], urlencoded: [], text: '' }
   } else if (formPairs.length) {
-    body = { type: 'form-data', json: '', form: formPairs.map(([k, v]) => makeRow(k, v)), urlencoded: [], text: '' }
+    // Семантика curl: значение `-F` с `@`-префиксом — файловая часть (`name=@path`),
+    // путь идёт в value, тип строки помечается 'file'; без `@` — текстовая строка.
+    body = {
+      type: 'form-data',
+      json: '',
+      form: formPairs.map(([k, v]) =>
+        String(v).startsWith('@') ? { ...makeRow(k, String(v).slice(1)), type: 'file' } : makeRow(k, v)
+      ),
+      urlencoded: [],
+      text: ''
+    }
   } else if (urlencodedParts.length) {
     // --data-urlencode: пары k=v (curl закодирует при отправке).
     const urlencoded = urlencodedParts.map((part) => {
@@ -381,7 +391,10 @@ export function generateCurl(snapshot) {
     } else if (bodyType === 'form-data') {
       for (const row of body.form ?? []) {
         if (row.enabled === false || String(row.key ?? '') === '') continue
-        parts.push('-F', q(`${row.key}=${row.value ?? ''}`))
+        // Файловая строка (type: 'file', в value — путь) экспортируется семантикой curl:
+        // `ключ=@путь`; текстовая — как раньше `ключ=значение`.
+        const value = row.type === 'file' ? `@${row.value ?? ''}` : (row.value ?? '')
+        parts.push('-F', q(`${row.key}=${value}`))
       }
     } else if (bodyType === 'json') {
       parts.push('-d', q(body.json ?? ''))

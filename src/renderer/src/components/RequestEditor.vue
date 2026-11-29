@@ -190,6 +190,7 @@ function cancel() {
           :rows="tabs.activeTab.body.form"
           key-placeholder="Поле"
           value-placeholder="Значение"
+          file-toggle
           @update:rows="tabs.updateActiveBody({ form: $event })"
         />
         <KeyValueTable
