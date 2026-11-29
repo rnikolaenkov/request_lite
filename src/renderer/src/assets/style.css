@@ -848,6 +848,11 @@ select:disabled {
   align-items: center;
 }
 
+/* Режим с 🔑-переключателем (диалог окружений): пятая колонка. */
+.kv-row.with-secret {
+  grid-template-columns: auto auto 1fr 1.4fr auto;
+}
+
 .kv-row.disabled .kv-key,
 .kv-row.disabled .kv-value {
   color: var(--text-disabled);
@@ -855,6 +860,14 @@ select:disabled {
 
 .kv-check {
   accent-color: var(--accent);
+}
+
+.kv-secret {
+  color: var(--text-secondary);
+}
+
+.kv-secret.active {
+  color: var(--accent);
 }
 
 /* Инпуты в grid-строке должны уметь сжиматься (min-width: auto распирает контейнеры). */

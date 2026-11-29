@@ -10,7 +10,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import * as storage from './storage.js'
 import { sendRequest } from './http.js'
 // Чистые модули без зависимостей (smoke-тесты уже импортируют их в Node) — design.md D7.
-import { buildVars, applyEnvironment } from '../renderer/src/lib/variables.js'
+import { buildVars, applyEnvironment, maskSecrets } from '../renderer/src/lib/variables.js'
 import { parseCurl, generateCurl } from '../renderer/src/lib/curl.js'
 
 const PROTOCOL_VERSION = '2025-06-18'
@@ -296,9 +296,14 @@ const TOOLS = [
       }
     },
     handler: async ({ projectId, requestId }) => {
-      const stored = (await storage.listRequests(projectId)).find((r) => r.id === String(requestId))
+      const pid = String(projectId)
+      const stored = (await storage.listRequests(pid)).find((r) => r.id === String(requestId))
       if (!stored) throw new Error(`Запрос не найден: ${requestId}`)
-      return generateCurl(stored)
+      // Экспорт маскирует секреты окружения проекта — тот же инвариант, что в UI
+      // (design.md D4); подстановка при send_request не маскируется (отправка не меняется).
+      const { environments, activeEnvId } = await storage.listEnvironments(pid)
+      const active = environments.find((env) => env.id === activeEnvId) ?? null
+      return generateCurl(maskSecrets(stored, active?.variables))
     }
   }
 ]

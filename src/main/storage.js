@@ -468,7 +468,14 @@ export async function saveEnvironment(projectId, environment) {
   const stored = {
     id: String(environment.id),
     name,
-    variables: environment.variables ?? []
+    // Нормализация строки переменной: id строки сохраняется (нужен KV-таблице),
+    // enabled/secret приводятся к boolean — на диске без мусора; чтение старых
+    // файлов без поля secret совместимо (undefined фальси = выключен).
+    variables: (environment.variables ?? []).map((variable) => ({
+      ...variable,
+      enabled: variable?.enabled !== false,
+      secret: Boolean(variable?.secret)
+    }))
   }
   return mutateJsonFile(projectPath(projectId), null, (project) => {
     if (!project) throw new Error(`Проект не найден: ${projectId}`)
