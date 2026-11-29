@@ -21,6 +21,12 @@ const api = {
   postman: {
     pickAndRead: () => ipcRenderer.invoke('postman:pickAndRead')
   },
+  bruno: {
+    pickAndRead: () => ipcRenderer.invoke('bruno:pickAndRead')
+  },
+  export: {
+    saveHurl: ({ name, content }) => ipcRenderer.invoke('export:saveHurl', { name, content })
+  },
   shell: {
     openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url)
   },
@@ -87,7 +93,9 @@ const api = {
       ipcRenderer
         .invoke('http:request', { requestId, request, history })
         .then((result) => ({ requestId, ...result })),
-    cancel: (requestId) => ipcRenderer.invoke('http:cancel', requestId)
+    cancel: (requestId) => ipcRenderer.invoke('http:cancel', requestId),
+    // Выбор файла для файловой строки form-data (диалог в main): {canceled, path|null}
+    pickFile: () => ipcRenderer.invoke('http:pickFile')
   },
   proxy: {
     start: (port) => ipcRenderer.invoke('proxy:start', port),
@@ -105,6 +113,8 @@ const api = {
     ipcRenderer.on('menu:save-request', () => callback('save-request'))
     ipcRenderer.on('menu:import-curl', () => callback('import-curl'))
     ipcRenderer.on('menu:import-postman', () => callback('import-postman'))
+    ipcRenderer.on('menu:import-bruno', () => callback('import-bruno'))
+    ipcRenderer.on('menu:export-hurl', () => callback('export-hurl'))
     ipcRenderer.on('menu:settings', () => callback('settings'))
     ipcRenderer.on('menu:about', () => callback('about'))
   },

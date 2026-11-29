@@ -1,10 +1,12 @@
 <script setup>
 import { computed, inject, onBeforeUnmount, ref, shallowRef } from 'vue'
+import { useEnvironmentsStore } from '../stores/environments.js'
 import { useProjectsStore } from '../stores/projects.js'
 import { useRequestsStore } from '../stores/requests.js'
 import { useTabsStore } from '../stores/tabs.js'
 import { generateCurl } from '../lib/curl.js'
 import { SNIPPET_LANGS, generateSnippet } from '../lib/snippets.js'
+import { maskSecrets } from '../lib/variables.js'
 import { toSnapshot } from '../stores/tabs.js'
 import ContextMenu from './ContextMenu.vue'
 import CurlExportPanel from './CurlExportPanel.vue'
@@ -12,6 +14,7 @@ import CurlExportPanel from './CurlExportPanel.vue'
 const tabs = useTabsStore()
 const projects = useProjectsStore()
 const requests = useRequestsStore()
+const environments = useEnvironmentsStore()
 const dialog = inject('dialog')
 
 const contextMenu = ref(null)
@@ -91,7 +94,11 @@ const menuItems = computed(() => {
     {
       label: 'Сгенерировать код',
       action: () => {
-        codePanelSnapshot.value = toSnapshot(tab)
+        // Снимок фиксируется вместе с маскированием секретов активного окружения —
+        // тот же источник переменных, что у подстановки при отправке (design.md D4).
+        const environments = useEnvironmentsStore()
+        const activeVars = environments.items.find((e) => e.id === environments.activeId)?.variables
+        codePanelSnapshot.value = maskSecrets(toSnapshot(tab), activeVars)
         codePanelVisible.value = true
       }
     },

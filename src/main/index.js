@@ -70,6 +70,14 @@ function buildMenu() {
           click: () => mainWindow?.webContents.send('menu:import-postman')
         },
         {
+          label: 'Импорт коллекции Bruno',
+          click: () => mainWindow?.webContents.send('menu:import-bruno')
+        },
+        {
+          label: 'Экспорт коллекции в Hurl',
+          click: () => mainWindow?.webContents.send('menu:export-hurl')
+        },
+        {
           label: 'Настройки',
           accelerator: 'CmdOrCtrl+,',
           click: () => mainWindow?.webContents.send('menu:settings')

@@ -1,7 +1,7 @@
 // Смоук-тесты: чистый Node, без Electron — хранилище, сборка/выполнение запросов, формат JSON.
 // Запуск: node scripts/smoke.mjs
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile, readdir, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
@@ -18,6 +18,8 @@ const snippets = await import('../src/renderer/src/lib/snippets.js')
 const postman = await import('../src/renderer/src/lib/postman.js')
 const openapi = await import('../src/renderer/src/lib/openapi.js')
 const loadtest = await import('../src/main/loadtest.js')
+const bruno = await import('../src/renderer/src/lib/bruno.js')
+const hurl = await import('../src/renderer/src/lib/hurl.js')
 const mcp = await import('../src/main/mcp.js')
 const mock = await import('../src/main/mock.js')
 
@@ -304,6 +306,34 @@ try {
   await check('saveRequest отклоняет пустое имя и запрос без id', async () => {
     await assert.rejects(() => storage.saveRequest(requestsProject.id, { id: 'req-3', name: '   ' }), /пустым/)
     await assert.rejects(() => storage.saveRequest(requestsProject.id, { name: 'NoId' }), /должен быть id/)
+  })
+
+  await check('saveRequest persist-ит файловую строку form-data: путь в JSON, содержимого файла нет', async () => {
+    const fileRowProject = await storage.createProject('Файловая строка')
+    const fileContent = 'СОДЕРЖИМОЕ-ФАЙЛА-НЕ-ДЛЯ-JSON'
+    const fileRowDir = join(root, 'storage-file-row')
+    await mkdir(fileRowDir, { recursive: true })
+    const filePath = join(fileRowDir, 'upload.txt')
+    await writeFile(filePath, fileContent, 'utf8')
+    await storage.saveRequest(fileRowProject.id, {
+      id: 'req-file',
+      name: 'Upload',
+      method: 'POST',
+      url: 'https://api.example.com/upload',
+      body: {
+        type: 'form-data',
+        form: [
+          { id: 'f1', key: 'note', value: 'текст', enabled: true },
+          { id: 'f2', key: 'photo', value: filePath, type: 'file', enabled: true }
+        ]
+      }
+    })
+    const onDisk = JSON.parse(await readFile(join(root, 'projects', `${fileRowProject.id}.json`), 'utf8'))
+    const rows = onDisk.requests.find((r) => r.id === 'req-file').body.form
+    assert.equal(rows[1].type, 'file', 'тип «файл» сохранён')
+    assert.equal(rows[1].value, filePath, 'путь сохранён')
+    const rawDisk = await readFile(join(root, 'projects', `${fileRowProject.id}.json`), 'utf8')
+    assert.ok(!rawDisk.includes(fileContent), 'содержимое файла на диск не попало')
   })
 
   await check('deleteRequest убирает запрос, остальные остаются; неизвестный id отклоняется', async () => {
@@ -676,6 +706,394 @@ try {
       await assert.rejects(() => storage.importCollection({ name: '   ' }), /пустым/)
     })
 
+  // --- Bruno-импорт: fixture + parseBrunoCollection (lib/bruno.js) ---
+
+  // Fixture: корень (seq-порядок + запрос без seq), вложенные папки, folder.bru,
+  // все тела (json с вложенными скобками, text, xml, form, multipart, graphql),
+  // auth (bearer/apikey/query/oauth2), env-файлы с vars:secret (блочная и списочная формы).
+  const FIXTURE_BRUNO_FILES = [
+    {
+      path: 'bruno.json',
+      content: JSON.stringify({ version: '1', name: 'Bruno Demo', type: 'collection' })
+    },
+    {
+      path: 'alpha.bru',
+      content: [
+        'meta {',
+        '  name: Alpha',
+        '  type: http',
+        '  seq: 1',
+        '}',
+        '',
+        'get {',
+        '  url: {{baseUrl}}/alpha',
+        '  body: none',
+        '  auth: none',
+        '}',
+        '',
+        'params:query {',
+        '  page: 2',
+        '  ~debug: 1',
+        '}',
+        '',
+        'headers {',
+        "  @description('''Bearer token obtained after login. Expires in 24 hours.''')",
+        '  Accept: application/json',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'omega.bru',
+      content: [
+        'meta {',
+        '  name: Omega',
+        '  type: http',
+        '  seq: 2',
+        '}',
+        '',
+        'post {',
+        '  url: {{baseUrl}}/echo',
+        '  body: json',
+        '  auth: bearer',
+        '}',
+        '',
+        'auth:bearer {',
+        '  token: {{jwt_token}}',
+        '}',
+        '',
+        'body:json {',
+        '  {',
+        '    "deep": {',
+        '      "inner": 1',
+        '    }',
+        '  }',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'zeta.bru',
+      content: [
+        'meta {',
+        '  name: Zeta',
+        '  type: http',
+        '}',
+        '',
+        'get {',
+        '  url: {{baseUrl}}/ping',
+        '  body: none',
+        '  auth: none',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'Auth/upload.bru',
+      content: [
+        'meta {',
+        '  name: upload',
+        '  type: http',
+        '  seq: 2',
+        '}',
+        '',
+        'post {',
+        '  url: {{baseUrl}}/upload',
+        '  body: multipartForm',
+        '  auth: oauth2',
+        '}',
+        '',
+        'body:multipartForm {',
+        '  photo: @/tmp/p.png',
+        '  note: hi',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'Auth/folder.bru',
+      content: [
+        'meta {',
+        '  name: Auth',
+        '}',
+        '',
+        'script:pre-request {',
+        '  bru.setVar("x", 1);',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'Auth/OAuth/token.bru',
+      content: [
+        'meta {',
+        '  name: Token',
+        '  type: http',
+        '  seq: 1',
+        '}',
+        '',
+        'post {',
+        '  url: {{baseUrl}}/token',
+        '  body: formUrlEncoded',
+        '  auth: apikey',
+        '}',
+        '',
+        'params:path {',
+        '  userId: 13',
+        '}',
+        '',
+        'auth:apikey {',
+        '  key: X-API-Key',
+        '  value: secret',
+        '  placement: queryparams',
+        '}',
+        '',
+        'body:form {',
+        '  grant: creds',
+        '  ~legacy: 1',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'Graph/ql.bru',
+      content: [
+        'meta {',
+        '  name: ql',
+        '  type: graphql',
+        '  seq: 1',
+        '}',
+        '',
+        'post {',
+        '  url: {{baseUrl}}/graphql',
+        '  body: graphql',
+        '}',
+        '',
+        'body:graphql {',
+        '  {',
+        '    launchesPast {',
+        '      launch_success',
+        '    }',
+        '  }',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'Lib/text.bru',
+      content: [
+        'meta {',
+        '  name: text',
+        '  type: http',
+        '  seq: 1',
+        '}',
+        '',
+        'post {',
+        '  url: {{baseUrl}}/text',
+        '  body: text',
+        '}',
+        '',
+        'body:text {',
+        '  просто текст',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'Lib/xml.bru',
+      content: [
+        'meta {',
+        '  name: xml',
+        '  type: http',
+        '  seq: 2',
+        '}',
+        '',
+        'post {',
+        '  url: {{baseUrl}}/xml',
+        '  body: xml',
+        '}',
+        '',
+        'body:xml {',
+        '  <name>John</name>',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'environments/Dev.bru',
+      content: [
+        'vars {',
+        '  baseUrl: http://dev.local',
+        '  apiKey: dev-123',
+        '}',
+        '',
+        'vars:secret {',
+        '  password: supersecret',
+        '}'
+      ].join('\n')
+    },
+    {
+      path: 'environments/Prod.bru',
+      content: [
+        'vars {',
+        '  baseUrl: http://prod.local',
+        '}',
+        '',
+        'vars:secret [',
+        '  apiKey',
+        ']'
+      ].join('\n')
+    }
+  ]
+
+  await check('parseBrunoCollection: типичная коллекция → имя из bruno.json, порядок обхода', () => {
+    const result = bruno.parseBrunoCollection({ name: 'Из Каталога', files: FIXTURE_BRUNO_FILES })
+    assert.equal(result.name, 'Bruno Demo', 'имя из bruno.json перекрывает имя каталога')
+    assert.equal(result.requests.length, 8)
+    assert.deepEqual(
+      result.requests.map((r) => r.name),
+      ['Alpha', 'Omega', 'Zeta', 'Auth / upload', 'Auth / OAuth / Token', 'Graph / ql', 'Lib / text', 'Lib / xml'],
+      'корень по seq (без seq — по имени файла), затем подпапки по алфавиту'
+    )
+  })
+
+  await check('parseBrunoCollection: сканер блоков — вложенные скобки в json-теле', () => {
+    const { requests } = bruno.parseBrunoCollection({ name: 'X', files: FIXTURE_BRUNO_FILES })
+    const omega = requests[1]
+    assert.equal(omega.method, 'POST')
+    assert.equal(omega.body.type, 'json')
+    assert.equal(omega.body.json, '{\n    "deep": {\n      "inner": 1\n    }\n  }', 'тело как есть, скобки не сломали разбор')
+  })
+
+  await check('parseBrunoCollection: ~disabled, аннотации @description, params:path игнорируется', () => {
+    const { requests } = bruno.parseBrunoCollection({ name: 'X', files: FIXTURE_BRUNO_FILES })
+    const alpha = requests[0]
+    assert.equal(alpha.method, 'GET')
+    assert.equal(alpha.params.length, 2)
+    assert.equal(alpha.params[0].key, 'page')
+    assert.equal(alpha.params[0].enabled, true)
+    assert.equal(alpha.params[1].key, 'debug', '~ → ключ без тильды')
+    assert.equal(alpha.params[1].enabled, false, 'disabled → снятая галочка')
+    assert.equal(alpha.headers.length, 1, '@description не попадает в таблицу')
+    assert.equal(alpha.headers[0].key, 'Accept')
+    assert.equal(alpha.headers[0].value, 'application/json')
+    const token = requests.find((r) => r.name === 'Auth / OAuth / Token')
+    assert.equal(token.params.length, 0, 'params:path не переносится')
+  })
+
+  await check('parseBrunoCollection: тела form/multipart/text/xml/graphql', () => {
+    const { requests } = bruno.parseBrunoCollection({ name: 'X', files: FIXTURE_BRUNO_FILES })
+    const token = requests.find((r) => r.name === 'Auth / OAuth / Token')
+    assert.equal(token.body.type, 'urlencoded', 'body:form → urlencoded')
+    assert.deepEqual(token.body.urlencoded.map((r) => r.key), ['grant', 'legacy'])
+    assert.equal(token.body.urlencoded[1].enabled, false)
+    const upload = requests.find((r) => r.name === 'Auth / upload')
+    assert.equal(upload.body.type, 'form-data', 'body:multipartForm → form-data')
+    assert.equal(upload.body.form[0].key, 'photo')
+    assert.equal(upload.body.form[0].value, '@/tmp/p.png', 'файл-поле → литерал @путь')
+    const ql = requests.find((r) => r.name === 'Graph / ql')
+    assert.equal(ql.body.type, 'none', 'graphql → тело none')
+    const text = requests.find((r) => r.name === 'Lib / text')
+    assert.equal(text.body.type, 'text')
+    assert.equal(text.body.text, 'просто текст')
+    const xml = requests.find((r) => r.name === 'Lib / xml')
+    assert.equal(xml.body.type, 'text', 'body:xml → текст как есть')
+    assert.equal(xml.body.text, '<name>John</name>')
+  })
+
+  await check('parseBrunoCollection: auth bearer/apikey(query)/oauth2→none', () => {
+    const { requests } = bruno.parseBrunoCollection({ name: 'X', files: FIXTURE_BRUNO_FILES })
+    const omega = requests[1]
+    assert.deepEqual(omega.auth, { type: 'bearer', token: '{{jwt_token}}' })
+    const token = requests.find((r) => r.name === 'Auth / OAuth / Token')
+    assert.equal(token.auth.type, 'apikey')
+    assert.equal(token.auth.key, 'X-API-Key')
+    assert.equal(token.auth.value, 'secret')
+    assert.equal(token.auth.placement, 'query', 'queryparams → query')
+    const upload = requests.find((r) => r.name === 'Auth / upload')
+    assert.equal(upload.auth.type, 'none', 'oauth2 → none')
+    const alpha = requests[0]
+    assert.deepEqual(alpha.auth, { type: 'none' })
+  })
+
+  await check('parseBrunoCollection: env-файлы → окружения, secret — disabled без значения', () => {
+    const result = bruno.parseBrunoCollection({ name: 'X', files: FIXTURE_BRUNO_FILES })
+    assert.deepEqual(result.environments.map((e) => e.name), ['Dev', 'Prod'], 'по имени файла')
+    const dev = result.environments[0]
+    assert.deepEqual(dev.variables.map((v) => v.key), ['baseUrl', 'apiKey', 'password'])
+    assert.equal(dev.variables[0].value, 'http://dev.local')
+    assert.equal(dev.variables[0].enabled, true)
+    assert.equal(dev.variables[2].enabled, false, 'секрет отключён')
+    assert.equal(dev.variables[2].value, '', 'значение секрета Bruno не хранит в файле')
+    const prod = result.environments[1]
+    assert.deepEqual(prod.variables.map((v) => v.key), ['baseUrl', 'apiKey'], 'списочная форма vars:secret')
+    assert.equal(prod.variables[1].enabled, false)
+    assert.equal(prod.variables[1].value, '')
+  })
+
+  await check('parseBrunoCollection: без bruno.json имя берётся из каталога', () => {
+    const result = bruno.parseBrunoCollection({
+      name: 'Из Каталога',
+      files: FIXTURE_BRUNO_FILES.filter((f) => f.path !== 'bruno.json')
+    })
+    assert.equal(result.name, 'Из Каталога')
+    assert.equal(result.requests.length, 8)
+  })
+
+  await check('parseBrunoCollection: ошибки — битый .bru, битый bruno.json, каталог без запросов', () => {
+    assert.throws(
+      () =>
+        bruno.parseBrunoCollection({
+          name: 'X',
+          files: [...FIXTURE_BRUNO_FILES, { path: 'broken.bru', content: 'meta {\n  name: Битый\n}' }]
+        }),
+      /broken\.bru/,
+      '.bru без блока метода — ошибка с именем файла'
+    )
+    assert.throws(
+      () => bruno.parseBrunoCollection({ name: 'X', files: [{ path: 'bruno.json', content: '{ это не json' }] }),
+      /bruno\.json повреждён/
+    )
+    assert.throws(
+      () => bruno.parseBrunoCollection({ name: 'X', files: [] }),
+      /Не похоже на коллекцию Bruno/,
+      'каталог без .bru-файлов — понятная ошибка'
+    )
+    assert.throws(
+      () => bruno.parseBrunoCollection({ name: 'X', files: [{ path: 'environments/Dev.bru', content: 'vars {}' }] }),
+      /Не похоже на коллекцию Bruno/,
+      'каталог только с env — нет запросов'
+    )
+  })
+
+  // --- Bruno-импорт: bulk-хранилище с несколькими окружениями (importCollection) ---
+
+  await check('importCollection: environments[] → несколько окружений, активное первое', async () => {
+    const parsed = bruno.parseBrunoCollection({ name: 'Bruno Demo', files: FIXTURE_BRUNO_FILES })
+    const project = await storage.importCollection({
+      name: parsed.name,
+      requests: parsed.requests,
+      environments: parsed.environments
+    })
+    assert.equal(project.name, 'Bruno Demo')
+    const projects = await storage.listProjects()
+    assert.ok(projects.some((p) => p.id === project.id), 'проект в индексе')
+    const onDisk = await storage.getProject(project.id)
+    assert.equal(onDisk.requests.length, 8)
+    assert.equal(onDisk.environments.length, 2)
+    assert.equal(onDisk.environments[0].name, 'Dev')
+    assert.equal(onDisk.environments[1].name, 'Prod')
+    assert.equal(onDisk.activeEnvId, onDisk.environments[0].id, 'активно первое окружение')
+    const secret = onDisk.environments[0].variables.find((v) => v.key === 'password')
+    assert.equal(secret.enabled, false, 'секрет — disabled строка на диске')
+    assert.equal(secret.value, '')
+  })
+
+  await check('importCollection: пустое environments[] → прежнее поведение (одно окружение из variables)', async () => {
+    const project = await storage.importCollection({
+      name: 'Solo',
+      requests: [],
+      environments: [],
+      variables: [{ id: 'v1', key: 'baseUrl', value: 'http://x' }]
+    })
+    const onDisk = await storage.getProject(project.id)
+    assert.equal(onDisk.environments.length, 1)
+    assert.equal(onDisk.environments[0].name, 'Solo')
+    assert.equal(onDisk.environments[0].variables[0].key, 'baseUrl')
+    assert.equal(onDisk.activeEnvId, onDisk.environments[0].id)
+  })
+
   // --- Окружения проекта: save/list/setActive/delete ---
   const envProject = await storage.createProject('Хранилище окружений')
 
@@ -706,6 +1124,41 @@ try {
     assert.equal(environments.length, 1)
     assert.equal(activeEnvId, null)
     await assert.rejects(() => storage.deleteEnvironment(envProject.id, 'env-1'), /не найден/)
+  })
+
+  await check('saveEnvironment нормализует secret к boolean; старый JSON без поля читается выключенным', async () => {
+    const envList = await storage.saveEnvironment(envProject.id, {
+      id: 'env-secret',
+      name: 'Secrets',
+      variables: [
+        { id: 's1', key: 'token', value: 't-secret-123', enabled: true, secret: true },
+        { id: 's2', key: 'page', value: '2', enabled: true, secret: 'да' }
+      ]
+    })
+    const stored = envList.find((e) => e.id === 'env-secret')
+    assert.equal(stored.variables[0].secret, true)
+    assert.equal(stored.variables[1].secret, true, 'truthy нормализуется к boolean')
+    assert.equal(stored.variables[0].id, 's1', 'id строки KV-таблицы сохранён')
+
+    const onDisk = JSON.parse(await readFile(join(root, 'projects', `${envProject.id}.json`), 'utf8'))
+    const diskRow = onDisk.environments.find((e) => e.id === 'env-secret').variables[0]
+    assert.equal(typeof diskRow.secret, 'boolean', 'на диске поле secret — boolean')
+
+    // Старый JSON: переменные без поля secret читаются как есть (undefined фальси).
+    onDisk.environments.push({
+      id: 'env-legacy',
+      name: 'Legacy',
+      variables: [{ id: 'v1', key: 'pw', value: 'p-secret-99', enabled: true }]
+    })
+    await writeFile(join(root, 'projects', `${envProject.id}.json`), JSON.stringify(onDisk), 'utf8')
+    const { environments: readBack } = await storage.listEnvironments(envProject.id)
+    const legacyRow = readBack.find((e) => e.id === 'env-legacy').variables[0]
+    assert.equal(legacyRow.secret, undefined, 'старый JSON читается без поля, секрет выключен')
+    const legacyMasked = variables.maskSecrets(
+      { url: 'x p-secret-99', params: [], headers: [], auth: { type: 'none' }, body: { type: 'none' } },
+      [legacyRow]
+    )
+    assert.equal(legacyMasked.url, 'x p-secret-99', 'без флага маскирования нет')
   })
 
   // --- Невалидный JSON не затирается ---
@@ -750,8 +1203,12 @@ try {
 
   // --- HTTP: сборка запроса (buildRequest) ---
 
-  await check('buildRequest мержит включённые params в query и сохраняет query из URL', () => {
-    const built = http.buildRequest({
+  // Отдельный каталог tmp-файлов для файловых частей multipart.
+  const httpDir = join(root, 'multipart')
+  await mkdir(httpDir, { recursive: true })
+
+  await check('buildRequest мержит включённые params в query и сохраняет query из URL', async () => {
+    const built = await http.buildRequest({
       method: 'GET',
       url: 'https://api.example.com/users?limit=10',
       params: [
@@ -764,8 +1221,8 @@ try {
     assert.equal(built.body, undefined)
   })
 
-  await check('buildRequest пропускает отключённые строки и строки с пустым ключом', () => {
-    const built = http.buildRequest({
+  await check('buildRequest пропускает отключённые строки и строки с пустым ключом', async () => {
+    const built = await http.buildRequest({
       method: 'GET',
       url: 'https://api.example.com',
       params: [
@@ -783,14 +1240,14 @@ try {
     assert.deepEqual(built.headers, [{ key: 'X-Real', value: 'yes' }])
   })
 
-  await check('buildRequest отклоняет пустой и невалидный URL кодом INVALID_URL', () => {
-    assert.throws(() => http.buildRequest({ method: 'GET', url: '' }), (err) => err.code === 'INVALID_URL')
-    assert.throws(() => http.buildRequest({ method: 'GET', url: 'not a url' }), (err) => err.code === 'INVALID_URL')
-    assert.throws(() => http.buildRequest({ method: 'GET', url: 'ftp://example.com' }), (err) => err.code === 'INVALID_URL')
+  await check('buildRequest отклоняет пустой и невалидный URL кодом INVALID_URL', async () => {
+    await assert.rejects(http.buildRequest({ method: 'GET', url: '' }), (err) => err.code === 'INVALID_URL')
+    await assert.rejects(http.buildRequest({ method: 'GET', url: 'not a url' }), (err) => err.code === 'INVALID_URL')
+    await assert.rejects(http.buildRequest({ method: 'GET', url: 'ftp://example.com' }), (err) => err.code === 'INVALID_URL')
   })
 
-  await check('buildRequest: bearer → Authorization: Bearer <token>', () => {
-    const built = http.buildRequest({
+  await check('buildRequest: bearer → Authorization: Bearer <token>', async () => {
+    const built = await http.buildRequest({
       method: 'GET',
       url: 'https://api.example.com',
       auth: { type: 'bearer', token: 't-secret-123' }
@@ -798,8 +1255,8 @@ try {
     assert.deepEqual(built.headers, [{ key: 'Authorization', value: 'Bearer t-secret-123' }])
   })
 
-  await check('buildRequest: bearer с пустым токеном не добавляет заголовок', () => {
-    const built = http.buildRequest({
+  await check('buildRequest: bearer с пустым токеном не добавляет заголовок', async () => {
+    const built = await http.buildRequest({
       method: 'GET',
       url: 'https://api.example.com',
       auth: { type: 'bearer', token: '' }
@@ -807,14 +1264,14 @@ try {
     assert.deepEqual(built.headers, [])
   })
 
-  await check('buildRequest: basic → Authorization: Basic <base64>, unicode через Buffer', () => {
-    const built = http.buildRequest({
+  await check('buildRequest: basic → Authorization: Basic <base64>, unicode через Buffer', async () => {
+    const built = await http.buildRequest({
       method: 'GET',
       url: 'https://api.example.com',
       auth: { type: 'basic', username: 'user', password: 'pass' }
     })
     assert.equal(built.headers[0].value, 'Basic dXNlcjpwYXNz')
-    const unicode = http.buildRequest({
+    const unicode = await http.buildRequest({
       method: 'GET',
       url: 'https://api.example.com',
       auth: { type: 'basic', username: 'user', password: 'пароль' }
@@ -822,15 +1279,15 @@ try {
     assert.equal(unicode.headers[0].value, 'Basic ' + Buffer.from('user:пароль', 'utf8').toString('base64'))
   })
 
-  await check('buildRequest: apikey в заголовок и в query по placement', () => {
-    const asHeader = http.buildRequest({
+  await check('buildRequest: apikey в заголовок и в query по placement', async () => {
+    const asHeader = await http.buildRequest({
       method: 'GET',
       url: 'https://api.example.com',
       auth: { type: 'apikey', key: 'X-Api-Key', value: 'k-42', placement: 'header' }
     })
     assert.deepEqual(asHeader.headers, [{ key: 'X-Api-Key', value: 'k-42' }])
 
-    const asQuery = http.buildRequest({
+    const asQuery = await http.buildRequest({
       method: 'GET',
       url: 'https://api.example.com',
       auth: { type: 'apikey', key: 'apiKey', value: 'k-42', placement: 'query' }
@@ -839,8 +1296,8 @@ try {
     assert.deepEqual(asQuery.headers, [])
   })
 
-  await check('buildRequest: тело json с Content-Type application/json', () => {
-    const built = http.buildRequest({
+  await check('buildRequest: тело json с Content-Type application/json', async () => {
+    const built = await http.buildRequest({
       method: 'POST',
       url: 'https://api.example.com',
       body: { type: 'json', json: '{"name":"Ann"}' }
@@ -849,8 +1306,8 @@ try {
     assert.deepEqual(built.headers, [{ key: 'Content-Type', value: 'application/json' }])
   })
 
-  await check('buildRequest: пользовательский Content-Type не дублируется авто-заголовком', () => {
-    const built = http.buildRequest({
+  await check('buildRequest: пользовательский Content-Type не дублируется авто-заголовком', async () => {
+    const built = await http.buildRequest({
       method: 'POST',
       url: 'https://api.example.com',
       headers: [{ id: '1', key: 'content-type', value: 'application/vnd.api+json', enabled: true }],
@@ -859,8 +1316,8 @@ try {
     assert.deepEqual(built.headers, [{ key: 'content-type', value: 'application/vnd.api+json' }])
   })
 
-  await check('buildRequest: тело urlencoded из таблицы с экранированием', () => {
-    const built = http.buildRequest({
+  await check('buildRequest: тело urlencoded из таблицы с экранированием', async () => {
+    const built = await http.buildRequest({
       method: 'POST',
       url: 'https://api.example.com/token',
       body: {
@@ -876,8 +1333,8 @@ try {
     assert.equal(built.headers[0].value, 'application/x-www-form-urlencoded')
   })
 
-  await check('buildRequest: тело text без обработки и none без тела', () => {
-    const text = http.buildRequest({
+  await check('buildRequest: тело text без обработки и none без тела', async () => {
+    const text = await http.buildRequest({
       method: 'POST',
       url: 'https://api.example.com',
       body: { type: 'text', text: 'просто текст' }
@@ -885,13 +1342,13 @@ try {
     assert.equal(text.body, 'просто текст')
     assert.equal(text.headers[0].value, 'text/plain')
 
-    const none = http.buildRequest({ method: 'GET', url: 'https://api.example.com', body: { type: 'none' } })
+    const none = await http.buildRequest({ method: 'GET', url: 'https://api.example.com', body: { type: 'none' } })
     assert.equal(none.body, undefined)
     assert.deepEqual(none.headers, [])
   })
 
-  await check('buildRequest: form-data собирается как multipart с границей', () => {
-    const built = http.buildRequest({
+  await check('buildRequest: form-data собирается как multipart с границей', async () => {
+    const built = await http.buildRequest({
       method: 'POST',
       url: 'https://api.example.com',
       body: {
@@ -906,11 +1363,127 @@ try {
     const ct = built.headers.find((h) => h.key === 'Content-Type')
     assert.ok(ct.value.startsWith('multipart/form-data; boundary=----postmanlite'), 'boundary в Content-Type')
     const boundary = ct.value.split('boundary=')[1]
-    assert.ok(built.body.startsWith(`--${boundary}\r\n`))
-    assert.ok(built.body.includes('Content-Disposition: form-data; name="field1"\r\n\r\nvalue1\r\n'))
-    assert.ok(built.body.includes('name="field2"'))
-    assert.ok(!built.body.includes('skip'), 'строка с пустым ключом не попадает в multipart')
-    assert.ok(built.body.endsWith(`--${boundary}--\r\n`))
+    assert.ok(Buffer.isBuffer(built.body), 'тело multipart — Buffer')
+    const bodyText = built.body.toString('utf8')
+    assert.ok(bodyText.startsWith(`--${boundary}\r\n`))
+    assert.ok(bodyText.includes('Content-Disposition: form-data; name="field1"\r\n\r\nvalue1\r\n'))
+    assert.ok(bodyText.includes('name="field2"'))
+    assert.ok(!bodyText.includes('skip'), 'строка с пустым ключом не попадает в multipart')
+    assert.ok(bodyText.endsWith(`--${boundary}--\r\n`))
+  })
+
+  await check('buildRequest: смешанное multipart — текстовая и файловая части побайтово', async () => {
+    const fileContent = 'PNG-данные\r\n--не-настоящий-boundary\r\nвторой строкой'
+    const filePath = join(httpDir, 'p.png')
+    await writeFile(filePath, fileContent, 'utf8')
+    const built = await http.buildRequest({
+      method: 'POST',
+      url: 'https://api.example.com',
+      body: {
+        type: 'form-data',
+        form: [
+          { id: '1', key: 'field1', value: 'value1', enabled: true },
+          { id: '2', key: 'photo', value: filePath, type: 'file', enabled: true }
+        ]
+      }
+    })
+    const ct = built.headers.find((h) => h.key === 'Content-Type')
+    const boundary = ct.value.split('boundary=')[1]
+    const expected =
+      `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="field1"\r\n\r\n` +
+      `value1\r\n` +
+      `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="photo"; filename="p.png"\r\n` +
+      `Content-Type: application/octet-stream\r\n\r\n` +
+      `${fileContent}\r\n` +
+      `--${boundary}--\r\n`
+    assert.ok(Buffer.isBuffer(built.body), 'тело multipart — Buffer')
+    assert.equal(built.body.toString('utf8'), expected)
+  })
+
+  await check('buildRequest: бинарь файловой части не искажается', async () => {
+    const bytes = Buffer.from(Array.from({ length: 512 }, (_, i) => i % 256))
+    const filePath = join(httpDir, 'blob.bin')
+    await writeFile(filePath, bytes)
+    const built = await http.buildRequest({
+      method: 'POST',
+      url: 'https://api.example.com',
+      body: { type: 'form-data', form: [{ id: '1', key: 'blob', value: filePath, type: 'file', enabled: true }] }
+    })
+    assert.ok(built.body.includes(bytes), 'байты файла вошли в тело без искажений')
+    assert.ok(built.body.includes('filename="blob.bin"'))
+  })
+
+  await check('buildRequest: кавычки и не-ASCII в именах поля и файла экранируются в Content-Disposition', async () => {
+    const filePath = join(httpDir, 'от чёт"ник.png')
+    await writeFile(filePath, 'x', 'utf8')
+    const built = await http.buildRequest({
+      method: 'POST',
+      url: 'https://api.example.com',
+      body: {
+        type: 'form-data',
+        form: [
+          { id: '1', key: 'note"a\\b', value: 'знач"ение\\слэш', enabled: true },
+          { id: '2', key: 'photo', value: filePath, type: 'file', enabled: true }
+        ]
+      }
+    })
+    const bodyText = built.body.toString('utf8')
+    assert.ok(bodyText.includes('name="note\\"a\\\\b"'), 'имя поля экранировано')
+    assert.ok(bodyText.includes('\r\n\r\nзнач"ение\\слэш\r\n'), 'значение текстовой части без искажений')
+    assert.ok(bodyText.includes('filename="от чёт\\"ник.png"'), 'имя файла экранировано')
+  })
+
+  await check('buildRequest: отсутствующий файл — FILE_NOT_FOUND, нечитаемый — FILE_READ', async () => {
+    await assert.rejects(
+      http.buildRequest({
+        method: 'POST',
+        url: 'https://api.example.com',
+        body: {
+          type: 'form-data',
+          form: [{ id: '1', key: 'photo', value: join(httpDir, 'missing.png'), type: 'file', enabled: true }]
+        }
+      }),
+      (err) => err.code === 'FILE_NOT_FOUND' && err.message.includes('missing.png')
+    )
+    // Пустой путь файловой строки — та же ошибка «файла нет».
+    await assert.rejects(
+      http.buildRequest({
+        method: 'POST',
+        url: 'https://api.example.com',
+        body: { type: 'form-data', form: [{ id: '1', key: 'photo', value: '', type: 'file', enabled: true }] }
+      }),
+      (err) => err.code === 'FILE_NOT_FOUND'
+    )
+    const unreadable = join(httpDir, 'no-access.txt')
+    await writeFile(unreadable, 'secret', 'utf8')
+    await chmod(unreadable, 0o000)
+    try {
+      await assert.rejects(
+        http.buildRequest({
+          method: 'POST',
+          url: 'https://api.example.com',
+          body: { type: 'form-data', form: [{ id: '1', key: 'photo', value: unreadable, type: 'file', enabled: true }] }
+        }),
+        (err) => err.code === 'FILE_READ'
+      )
+    } finally {
+      await chmod(unreadable, 0o644)
+    }
+  })
+
+  await check('buildRequest: GET/HEAD не материализуют тело и не читают файлы', async () => {
+    const built = await http.buildRequest({
+      method: 'GET',
+      url: 'https://api.example.com',
+      body: {
+        type: 'form-data',
+        form: [{ id: '1', key: 'photo', value: join(httpDir, 'missing.png'), type: 'file', enabled: true }]
+      }
+    })
+    assert.equal(built.body, undefined, 'GET без тела')
+    assert.deepEqual(built.headers, [], 'авто Content-Type без тела не ставится')
   })
 
   // --- HTTP: выполнение (sendRequest) на локальном сервере ---
@@ -927,6 +1500,12 @@ try {
       if (req.url === '/big') {
         res.writeHead(200, { 'Content-Type': 'text/plain' })
         res.end('x'.repeat(5000))
+        return
+      }
+      if (req.url === '/bytes') {
+        // Тело приходит байтово — отдаём base64, чтобы сравнить побайтово в тесте.
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
+        res.end(Buffer.concat(chunks).toString('base64'))
         return
       }
       res.writeHead(201, { 'Content-Type': 'application/json; charset=utf-8', 'X-Served-By': 'smoke' })
@@ -991,6 +1570,31 @@ try {
       assert.equal(echo.headers['content-type'].startsWith('multipart/form-data; boundary='), true)
       assert.ok(echo.body.includes('name="field1"'), 'сервер получил часть field1')
       assert.ok(echo.body.includes('value2'), 'сервер получил значение field2')
+    })
+
+    await check('sendRequest отправляет файловую часть multipart побайтово через fetch', async () => {
+      const fileContent = Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe, 0x0d, 0x0a, 0x00, 0x50, 0x4e, 0x47])
+      const filePath = join(httpDir, 'smoke-send.bin')
+      await writeFile(filePath, fileContent)
+      const response = await http.sendRequest(
+        {
+          method: 'POST',
+          url: `${base}/bytes`,
+          body: {
+            type: 'form-data',
+            form: [
+              { id: '1', key: 'photo', value: filePath, type: 'file', enabled: true },
+              { id: '2', key: 'note', value: 'текст', enabled: true }
+            ]
+          }
+        },
+        'smoke-8'
+      )
+      const raw = Buffer.from(response.body, 'base64')
+      assert.ok(raw.includes('filename="smoke-send.bin"'), 'имя файла в Content-Disposition')
+      assert.ok(raw.includes('Content-Type: application/octet-stream'), 'Content-Type файловой части')
+      assert.ok(raw.includes(fileContent), 'байты файла дошли до сервера без искажений')
+      assert.ok(raw.includes('\r\n\r\nтекст\r\n'), 'текстовая часть рядом с файловой')
     })
 
     await check('sendRequest: cancelRequest прерывает выполнение кодом ABORTED', async () => {
@@ -1151,6 +1755,89 @@ try {
       )
       assert.equal(urlencoded.body.urlencoded[0].key, 'fieldX')
       assert.equal(urlencoded.body.urlencoded[0].value, 'valY')
+    })
+
+    await check('maskSecrets заменяет значения secret-переменных на {{ключ}} во всех полях снимка', () => {
+      const vars = [
+        { key: 'token', value: 't-secret-123', enabled: true, secret: true },
+        { key: 'page', value: '2', enabled: true, secret: false }
+      ]
+      const masked = variables.maskSecrets(
+        {
+          url: 'https://api.example.com/t-secret-123?page=2',
+          params: [{ id: 'p1', key: 'page', value: '2', enabled: true }],
+          headers: [{ id: 'h1', key: 'Authorization', value: 'Bearer t-secret-123', enabled: true }],
+          auth: { type: 'apikey', key: 'X-Key', value: 't-secret-123', placement: 'header' },
+          body: { type: 'json', json: '{"token":"t-secret-123","page":"2"}' }
+        },
+        vars
+      )
+      assert.equal(masked.url, 'https://api.example.com/{{token}}?page=2')
+      assert.equal(masked.headers[0].value, 'Bearer {{token}}')
+      assert.equal(masked.auth.value, '{{token}}')
+      assert.equal(masked.body.json, '{"token":"{{token}}","page":"2"}', 'не-secret значение не тронуто')
+
+      const formMasked = variables.maskSecrets(
+        {
+          url: 'http://x',
+          params: [],
+          headers: [],
+          auth: { type: 'none' },
+          body: {
+            type: 'form-data',
+            form: [{ id: 'f1', key: 'password', value: 'p-secret-99', enabled: true }]
+          }
+        },
+        [{ key: 'password', value: 'p-secret-99', enabled: true, secret: true }]
+      )
+      assert.equal(formMasked.body.form[0].value, '{{password}}')
+
+      const urlencodedMasked = variables.maskSecrets(
+        {
+          url: 'http://x',
+          params: [],
+          headers: [],
+          auth: { type: 'none' },
+          body: { type: 'urlencoded', urlencoded: [{ id: 'u1', key: 'pw', value: 'p-secret-99', enabled: true }] }
+        },
+        [{ key: 'pw', value: 'p-secret-99', enabled: false, secret: true }]
+      )
+      assert.equal(urlencodedMasked.body.urlencoded[0].value, '{{pw}}', 'выключенный секрет маскируется')
+    })
+
+    await check('maskSecrets: короткое и пустое значения, без секретов снимок как есть, longest-first', () => {
+      const shortMasked = variables.maskSecrets(
+        { url: 'http://x?a1=1', params: [], headers: [], auth: { type: 'none' }, body: { type: 'none' } },
+        [{ key: 'pin', value: 'a1', enabled: true, secret: true }]
+      )
+      assert.equal(shortMasked.url, 'http://x?a1=1', 'короткое значение не маскируется (порог 4)')
+
+      const emptyMasked = variables.maskSecrets(
+        { url: 'http://x', params: [], headers: [], auth: { type: 'none' }, body: { type: 'none' } },
+        [{ key: 'empty', value: '', enabled: true, secret: true }]
+      )
+      assert.equal(emptyMasked.url, 'http://x', 'пустое значение не маскируется')
+
+      const snapshot = { url: 'http://x', params: [], headers: [], auth: { type: 'none' }, body: { type: 'none' } }
+      const noneMasked = variables.maskSecrets(snapshot, [
+        { key: 'a', value: 'обычное-значение', enabled: true, secret: false }
+      ])
+      assert.equal(noneMasked, snapshot, 'без секретов возвращается тот же снимок')
+
+      const overlap = variables.maskSecrets(
+        { url: 'http://x/super-secret-token', params: [], headers: [], auth: { type: 'none' }, body: { type: 'none' } },
+        [
+          { key: 'token', value: 'secret-token', enabled: true, secret: true },
+          { key: 'full', value: 'super-secret-token', enabled: true, secret: true }
+        ]
+      )
+      assert.equal(overlap.url, 'http://x/{{full}}', 'более длинный секрет выигрывает')
+
+      const unresolved = variables.maskSecrets(
+        { url: '{{baseUrl}}/echo', params: [], headers: [], auth: { type: 'none' }, body: { type: 'none' } },
+        [{ key: 'token', value: 't-secret-123', enabled: true, secret: true }]
+      )
+      assert.equal(unresolved.url, '{{baseUrl}}/echo', 'плейсхолдеры остаются литеральными')
     })
 
     // --- curl: парсер (lib/curl.js) ---
@@ -1402,6 +2089,229 @@ try {
       assert.equal(parsed.auth.password, 'pass word')
     })
 
+    await check('curl round-trip файловой строки: -F k=@путь в обе стороны, тип и путь сохраняются', () => {
+      const snapshot = {
+        method: 'POST',
+        url: 'https://x.test',
+        params: [],
+        headers: [],
+        body: {
+          type: 'form-data',
+          json: '',
+          text: '',
+          urlencoded: [],
+          form: [
+            { id: 'f1', key: 'photo', value: '/tmp/p.png', type: 'file', enabled: true },
+            { id: 'f2', key: 'note', value: 'текст', enabled: true }
+          ]
+        },
+        auth: { type: 'none' },
+        sslVerify: true
+      }
+      const command = curl.generateCurl(snapshot)
+      assert.ok(command.includes(`-F 'photo=@/tmp/p.png'`), 'файловая строка экспортируется как @путь')
+      assert.ok(command.includes(`-F 'note=текст'`), 'текстовая строка без @')
+
+      const parsed = curl.parseCurl(command)
+      const photo = parsed.body.form.find((r) => r.key === 'photo')
+      const note = parsed.body.form.find((r) => r.key === 'note')
+      assert.equal(photo.type, 'file', 'импорт -F с @ даёт файловую строку')
+      assert.equal(photo.value, '/tmp/p.png')
+      assert.ok(note.type !== 'file', 'текстовая строка осталась текстовой')
+      assert.equal(note.value, 'текст')
+
+      // Путь с одинарной кавычкой: экранирование генератора переживает парсер.
+      const withQuote = {
+        ...snapshot,
+        body: {
+          ...snapshot.body,
+          form: [{ id: 'f3', key: 'doc', value: "/tmp/it's.png", type: 'file', enabled: true }]
+        }
+      }
+      const reparsed = curl.parseCurl(curl.generateCurl(withQuote))
+      const doc = reparsed.body.form.find((r) => r.key === 'doc')
+      assert.equal(doc.type, 'file')
+      assert.equal(doc.value, "/tmp/it's.png")
+    })
+
+    await check('Экспорт поверх maskSecrets: curl и сниппеты показывают {{ключ}} вместо секрета', () => {
+      const vars = [
+        { key: 'token', value: 't-secret-123', enabled: true, secret: true },
+        { key: 'page', value: '2', enabled: true, secret: false }
+      ]
+      const snapshot = variables.maskSecrets(
+        {
+          name: 'Demo',
+          method: 'POST',
+          url: 'https://api.example.com/login',
+          params: [{ id: 'p1', key: 'page', value: '2', enabled: true }],
+          headers: [{ id: 'h1', key: 'Authorization', value: 'Bearer t-secret-123', enabled: true }],
+          body: { type: 'json', json: '{"token":"t-secret-123","page":"2"}', form: [], urlencoded: [], text: '' },
+          auth: { type: 'none' },
+          sslVerify: true
+        },
+        vars
+      )
+      const command = curl.generateCurl(snapshot)
+      assert.ok(command.includes('{{token}}'), 'curl содержит плейсхолдер')
+      assert.ok(!command.includes('t-secret-123'), 'curl не содержит литерального секрета')
+      for (const lang of snippets.SNIPPET_LANGS) {
+        const code = snippets.generateSnippet(snapshot, lang.value)
+        assert.ok(code.includes('{{token}}'), `${lang.label}: плейсхолдер на месте`)
+        assert.ok(!code.includes('t-secret-123'), `${lang.label}: литерального секрета нет`)
+      }
+    })
+
+    // --- Hurl-экспорт (lib/hurl.js) ---
+
+    const FIXTURE_HURL_REQUESTS = [
+      { id: 'r1', name: 'Вход', method: 'POST', url: '{{baseUrl}}/users',
+        params: [
+          { id: 'p1', key: 'page', value: '2', enabled: true },
+          { id: 'p2', key: 'debug', value: '1', enabled: false }
+        ],
+        headers: [
+          { id: 'h1', key: 'Accept', value: 'application/json', enabled: true },
+          { id: 'h2', key: 'X-Debug', value: '1', enabled: false },
+          { id: 'h3', key: 'X-Dup', value: 'first', enabled: true },
+          { id: 'h4', key: 'X-Dup', value: 'second', enabled: true }
+        ],
+        body: { type: 'json', json: '{"name":"{{name}}"}', form: [], urlencoded: [], text: '' },
+        auth: { type: 'bearer', token: '{{token}}' }, sslVerify: true },
+      { id: 'r2', name: 'Токен', method: 'POST', url: 'https://x.test/token',
+        params: [], headers: [],
+        body: { type: 'urlencoded', json: '', form: [], text: '', urlencoded: [
+          { id: 'u1', key: 'grant_type', value: 'client_credentials', enabled: true },
+          { id: 'u2', key: 'skip', value: 'x', enabled: false }
+        ] },
+        auth: { type: 'basic', username: 'user', password: 'p@ss' }, sslVerify: true },
+      { id: 'r3', name: 'Фото', method: 'POST', url: 'https://x.test/upload',
+        params: [], headers: [{ id: 'h1', key: 'X-Trace', value: 'abc', enabled: true }],
+        body: { type: 'form-data', json: '', text: '', urlencoded: [], form: [
+          { id: 'f1', key: 'photo', value: '@/tmp/p.png', enabled: true }
+        ] },
+        auth: { type: 'apikey', key: 'api_key', value: 'k-1', placement: 'query' }, sslVerify: false },
+      { id: 'r4', name: 'Пинг', method: 'GET', url: '{{baseUrl}}/ping',
+        params: [], headers: [],
+        body: { type: 'json', json: '{"x":1}', form: [], urlencoded: [], text: '' },
+        auth: { type: 'none' }, sslVerify: true },
+      { id: 'r5', name: 'Край', method: 'POST', url: 'https://x.test/edge',
+        params: [], headers: [],
+        body: { type: 'text', json: '', form: [], urlencoded: [], text: '# строка-комментарий\n[Headers]\nне секция' },
+        auth: { type: 'none' }, sslVerify: true }
+    ]
+
+    await check('generateHurlFile: шапка, порядок сайдбара, комментарии имён, пустой проект', () => {
+      const file = hurl.generateHurlFile({ name: 'API Demo', requests: FIXTURE_HURL_REQUESTS })
+      assert.ok(
+        file.startsWith('# API Demo — экспорт Request Lite\n# hurl --variable baseUrl=... <файл>.hurl\n# Hurl не считает HTTP-ошибки'),
+        'шапка: имя проекта, пример запуска, подсказка --test/--fail-on-error'
+      )
+      const indexes = ['Вход', 'Токен', 'Фото', 'Пинг', 'Край'].map((n) => file.indexOf(`# ${n}`))
+      for (let i = 1; i < indexes.length; i += 1) {
+        assert.ok(indexes[i - 1] < indexes[i], 'entry в порядке сайдбара, комментарий имени перед entry')
+      }
+      assert.ok(file.includes('POST {{baseUrl}}/users'), 'первая строка entry — МЕТОД URL')
+
+      const empty = hurl.generateHurlFile({ name: 'Пустой', requests: [] })
+      assert.ok(empty.startsWith('# Пустой — экспорт Request Lite'))
+      assert.ok(!/\n(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS) /m.test(empty), 'пустой проект — только шапка')
+    })
+
+    await check('generateHurlEntry: query/apikey-query в URL, [Headers] (авто Content-Type, дубли, выключенные), {{var}} литерально', () => {
+      const entry = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[0])
+      assert.ok(entry.startsWith('# Вход\nPOST {{baseUrl}}/users?page=2'), 'query из включённых params, выключенный пропущен')
+      assert.ok(entry.includes('{"name":"{{name}}"}'), 'json-тело инлайн, {{var}} литерально')
+      assert.ok(entry.indexOf('[Headers]') > entry.indexOf('{"name"'), '[Headers] после тела')
+      assert.ok(entry.includes('Content-Type: application/json'), 'авто Content-Type для json')
+      assert.ok(entry.includes('Accept: application/json'), 'пользовательский заголовок перенесён')
+      assert.ok(!entry.includes('X-Debug'), 'выключенный заголовок пропущен')
+      assert.ok(entry.includes('X-Dup: first') && entry.includes('X-Dup: second'), 'дубли заголовков повторяются')
+      assert.ok(entry.includes('Authorization: Bearer {{token}}'), 'bearer — заголовок, {{var}} литерально')
+
+      const query = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[2])
+      assert.ok(query.includes('https://x.test/upload?api_key=k-1'), 'apikey в query — в URL')
+      assert.ok(!query.includes('api_key: k-1'), 'apikey в query не попадает в [Headers]')
+    })
+
+    await check('generateHurlEntry: [FormParams], [MultipartFormData] @путь литералом, GET без тела', () => {
+      const form = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[1])
+      assert.ok(form.includes('[FormParams]\ngrant_type: client_credentials'), 'urlencoded → [FormParams]')
+      assert.ok(!form.includes('skip'), 'выключенная строка пропущена')
+
+      const multipart = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[2])
+      assert.ok(multipart.includes('[MultipartFormData]\nphoto: @/tmp/p.png'), 'form-data → [MultipartFormData], @путь литералом')
+
+      const getWithBody = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[3])
+      assert.ok(!getWithBody.includes('{"x":1}'), 'GET не несёт тела')
+      assert.ok(!getWithBody.includes('[Headers]'), 'GET без тела и своих заголовков — без Content-Type')
+    })
+
+    await check('generateHurlEntry: [BasicAuth], [Options] insecure, sslVerify true — без секции', () => {
+      const basic = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[1])
+      assert.ok(basic.includes('[BasicAuth]\nuser: p@ss'), 'basic → [BasicAuth]')
+      assert.ok(!basic.includes('[Options]'), 'sslVerify true — секции нет')
+
+      const insecure = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[2])
+      assert.ok(insecure.includes('[Options]\ninsecure: true'), 'sslVerify false → insecure: true')
+    })
+
+    await check('generateHurlEntry: краевые тела — строки # и [Headers] в тексте выводятся как есть (characterize)', () => {
+      const edge = hurl.generateHurlEntry(FIXTURE_HURL_REQUESTS[4])
+      assert.ok(edge.includes('# строка-комментарий\n[Headers]\nне секция'), 'тело сырой строкой без экранирования')
+    })
+
+    // Characterize: точный вывод файла на одном entry — порядок строк entry стабилен
+    // (шапка → # имя → МЕТОД URL → тело → [Headers] → [BasicAuth] → [Options]).
+    await check('Hurl-экспорт поверх maskSecrets: секрет в [Headers] → {{ключ}}, литерала нет', () => {
+      const snapshot = variables.maskSecrets(
+        {
+          id: 'r1',
+          name: 'Вход',
+          method: 'POST',
+          url: 'https://api.example.com/login',
+          params: [],
+          headers: [
+            { id: 'h1', key: 'X-Api-Key', value: 'k-secret-4567', enabled: true },
+            { id: 'h2', key: 'Accept', value: 'application/json', enabled: true }
+          ],
+          body: { type: 'none', json: '', text: '', form: [], urlencoded: [] },
+          auth: { type: 'none' },
+          sslVerify: true
+        },
+        [{ key: 'apiKey', value: 'k-secret-4567', enabled: true, secret: true }]
+      )
+      const file = hurl.generateHurlFile({ name: 'Demo', requests: [snapshot] })
+      assert.ok(file.includes('X-Api-Key: {{apiKey}}'), 'секция [Headers] с плейсхолдером')
+      assert.ok(!file.includes('k-secret-4567'), 'литерального секрета в файле нет')
+      assert.ok(file.includes('Accept: application/json'), 'не-secret заголовок не тронут')
+    })
+
+    await check('generateHurlFile: characterize — точный вывод файла на одном entry', () => {
+      const snapshot = { id: 'r1', name: 'Вход', method: 'POST', url: '{{baseUrl}}/users',
+        params: [{ id: 'p1', key: 'page', value: '2', enabled: true }],
+        headers: [{ id: 'h1', key: 'X-Note', value: "it's fine", enabled: true }],
+        body: { type: 'json', json: '{"name":"Ann"}', form: [], urlencoded: [], text: '' },
+        auth: { type: 'bearer', token: 't-1' }, sslVerify: true }
+      assert.equal(
+        hurl.generateHurlFile({ name: 'Demo', requests: [snapshot] }),
+        [
+          '# Demo — экспорт Request Lite',
+          '# hurl --variable baseUrl=... <файл>.hurl',
+          '# Hurl не считает HTTP-ошибки провалом по умолчанию — для CI используйте --test или --fail-on-error',
+          '',
+          '# Вход',
+          'POST {{baseUrl}}/users?page=2',
+          '{"name":"Ann"}',
+          '[Headers]',
+          'Content-Type: application/json',
+          'Authorization: Bearer t-1',
+          "X-Note: it's fine",
+          ''
+        ].join('\n')
+      )
+    })
+
     // --- Сниппеты кода (lib/snippets.js) ---
     // Текст сниппета — строки с одним завершающим переводом строки.
     const snippetText = (...lines) => `${lines.join('\n')}\n`
@@ -1571,7 +2481,7 @@ try {
       assert.ok(!formPython.includes('skip') && !formPython.includes('Content-Type'))
     })
 
-    await check('generateSnippet: basic-авторизация (fetch — заголовок, axios и python — опция клиента)', () => {
+    await check('generateSnippet: basic-авторизация (fetch — заголовок, axios и python — опция клиента)', async () => {
       const basic = { method: 'GET', url: 'https://x.test', params: [], headers: [], body: { type: 'none' }, auth: { type: 'basic', username: 'user', password: 'p@ss' } }
       assert.ok(snippet(basic, 'fetch').includes(`'Authorization': 'Basic dXNlcjpwQHNz'`))
       assert.ok(snippet(basic, 'axios').includes(`auth: { username: 'user', password: 'p@ss' }`))
@@ -1579,7 +2489,7 @@ try {
 
       // Кириллический логин: base64 в UTF-8 совпадает с заголовком, который собирает main.
       const cyrillic = { ...basic, auth: { type: 'basic', username: 'логин', password: 'пароль' } }
-      const expected = http.buildRequest(cyrillic).headers.find((h) => h.key === 'Authorization').value
+      const expected = (await http.buildRequest(cyrillic)).headers.find((h) => h.key === 'Authorization').value
       assert.ok(expected.startsWith('Basic '))
       assert.ok(snippet(cyrillic, 'fetch').includes(`'Authorization': '${expected}'`))
 
@@ -2010,6 +2920,32 @@ try {
         assert.equal(out.ok, true)
         assert.equal(out.data.method, 'POST')
         assert.equal(out.data.url, 'https://x.dev/p')
+      })
+
+      await check('export_curl маскирует секреты активного окружения проекта', async () => {
+        const project = (await storage.listProjects())[0]
+        await storage.saveEnvironment(project.id, {
+          id: 'env-mcp-secret',
+          name: 'Secrets',
+          variables: [{ key: 'apiKey', value: 'k-secret-4567', enabled: true, secret: true }]
+        })
+        await storage.setActiveEnvironment(project.id, 'env-mcp-secret')
+        let out = await mcpTool('create_request', {
+          projectId: project.id,
+          request: {
+            name: 'CurlSecret',
+            method: 'GET',
+            url: 'https://api.example.com/data',
+            headers: [{ key: 'X-Api-Key', value: 'k-secret-4567', enabled: true }]
+          }
+        })
+        const secretId = out.data.find((r) => r.name === 'CurlSecret').id
+        out = await mcpTool('export_curl', { projectId: project.id, requestId: secretId })
+        assert.ok(out.data.includes('{{apiKey}}'), 'экспорт содержит плейсхолдер')
+        assert.ok(!out.data.includes('k-secret-4567'), 'литерального секрета в команде нет')
+        await storage.setActiveEnvironment(project.id, null)
+        out = await mcpTool('export_curl', { projectId: project.id, requestId: secretId })
+        assert.ok(out.data.includes('k-secret-4567'), 'без активного окружения литерал остаётся')
       })
     } finally {
       echo.closeAllConnections()

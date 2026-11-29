@@ -930,6 +930,45 @@ textarea:disabled {
   align-items: center;
 }
 
+/* Режим с 🔑-переключателем (диалог окружений): пятая колонка. */
+.kv-row.with-secret {
+  grid-template-columns: auto auto 1fr 1.4fr auto;
+}
+
+/* Режим с 📎-переключателем (form-data): пятая колонка. */
+.kv-row.with-file {
+  grid-template-columns: auto auto 1fr 1.4fr auto;
+}
+
+.kv-file-toggle {
+  color: var(--text-secondary);
+}
+
+.kv-file-toggle.active {
+  color: var(--accent);
+}
+
+/* Значение файловой строки — кнопка-путь (клик открывает диалог выбора файла в main). */
+.kv-file-value {
+  min-width: 0;
+  width: 100%;
+  padding: 6px 8px;
+  text-align: left;
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.kv-file-value:hover {
+  border-color: var(--accent);
+}
+
 .kv-row.disabled .kv-key,
 .kv-row.disabled .kv-value {
   color: var(--text-disabled);
@@ -937,6 +976,14 @@ textarea:disabled {
 
 .kv-check {
   accent-color: var(--accent);
+}
+
+.kv-secret {
+  color: var(--text-secondary);
+}
+
+.kv-secret.active {
+  color: var(--accent);
 }
 
 /* Инпуты в grid-строке должны уметь сжиматься (min-width: auto распирает контейнеры). */
