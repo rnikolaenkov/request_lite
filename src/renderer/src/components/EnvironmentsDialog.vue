@@ -58,7 +58,7 @@ function createEnvironment() {
   const environment = {
     id: crypto.randomUUID(),
     name: 'New Environment',
-    variables: [{ id: crypto.randomUUID(), key: '', value: '', enabled: true }]
+    variables: [{ id: crypto.randomUUID(), key: '', value: '', enabled: true, secret: false }]
   }
   environments.save(environment).then(() => {
     selectedId.value = environment.id
@@ -80,7 +80,7 @@ async function removeEnvironment() {
 }
 
 function addVariable() {
-  editing.value?.variables.push({ id: crypto.randomUUID(), key: '', value: '', enabled: true })
+  editing.value?.variables.push({ id: crypto.randomUUID(), key: '', value: '', enabled: true, secret: false })
 }
 
 async function saveEditing() {
@@ -132,6 +132,7 @@ async function saveEditing() {
                 :rows="editing.variables"
                 key-placeholder="Переменная"
                 value-placeholder="Значение"
+                secret-toggle
                 @update:rows="editing.variables = $event"
               />
               <p v-else class="kv-empty">Переменных нет — добавьте первую</p>

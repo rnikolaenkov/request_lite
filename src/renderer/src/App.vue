@@ -3,6 +3,7 @@ import { onMounted, provide, ref } from 'vue'
 import { parseCollection } from './lib/postman.js'
 import { parseBrunoCollection } from './lib/bruno.js'
 import { generateHurlFile } from './lib/hurl.js'
+import { maskSecrets } from './lib/variables.js'
 import { useEnvironmentsStore } from './stores/environments.js'
 import { useMocksStore } from './stores/mocks.js'
 import { useProjectsStore } from './stores/projects.js'
@@ -77,14 +78,19 @@ async function importBruno() {
 }
 
 // Экспорт коллекции активного проекта в .hurl: снимки запросов → генерация → save-диалог.
-// Пустой проект валиден (файл только с шапкой); отмена диалога — тишина.
+// Снимки маскируются секретами активного окружения (design.md D4) — .hurl часто
+// уезжает в CI-репозиторий. Пустой проект валиден (файл только с шапкой); отмена диалога — тишина.
 async function exportHurl() {
   const project = projects.activeProject
   if (!project) return
   let content
   try {
     await requests.load(project.id)
-    content = generateHurlFile({ name: project.name, requests: requests.items })
+    const activeVars = environments.items.find((e) => e.id === environments.activeId)?.variables
+    content = generateHurlFile({
+      name: project.name,
+      requests: requests.items.map((request) => maskSecrets(request, activeVars))
+    })
   } catch (err) {
     await dialog.value.alert({ title: 'Экспорт коллекции в Hurl', message: err?.message ?? 'Не удалось прочитать запросы проекта' })
     return

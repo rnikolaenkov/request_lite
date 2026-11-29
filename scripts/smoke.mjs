@@ -1034,6 +1034,41 @@ try {
     await assert.rejects(() => storage.deleteEnvironment(envProject.id, 'env-1'), /не найден/)
   })
 
+  await check('saveEnvironment нормализует secret к boolean; старый JSON без поля читается выключенным', async () => {
+    const envList = await storage.saveEnvironment(envProject.id, {
+      id: 'env-secret',
+      name: 'Secrets',
+      variables: [
+        { id: 's1', key: 'token', value: 't-secret-123', enabled: true, secret: true },
+        { id: 's2', key: 'page', value: '2', enabled: true, secret: 'да' }
+      ]
+    })
+    const stored = envList.find((e) => e.id === 'env-secret')
+    assert.equal(stored.variables[0].secret, true)
+    assert.equal(stored.variables[1].secret, true, 'truthy нормализуется к boolean')
+    assert.equal(stored.variables[0].id, 's1', 'id строки KV-таблицы сохранён')
+
+    const onDisk = JSON.parse(await readFile(join(root, 'projects', `${envProject.id}.json`), 'utf8'))
+    const diskRow = onDisk.environments.find((e) => e.id === 'env-secret').variables[0]
+    assert.equal(typeof diskRow.secret, 'boolean', 'на диске поле secret — boolean')
+
+    // Старый JSON: переменные без поля secret читаются как есть (undefined фальси).
+    onDisk.environments.push({
+      id: 'env-legacy',
+      name: 'Legacy',
+      variables: [{ id: 'v1', key: 'pw', value: 'p-secret-99', enabled: true }]
+    })
+    await writeFile(join(root, 'projects', `${envProject.id}.json`), JSON.stringify(onDisk), 'utf8')
+    const { environments: readBack } = await storage.listEnvironments(envProject.id)
+    const legacyRow = readBack.find((e) => e.id === 'env-legacy').variables[0]
+    assert.equal(legacyRow.secret, undefined, 'старый JSON читается без поля, секрет выключен')
+    const legacyMasked = variables.maskSecrets(
+      { url: 'x p-secret-99', params: [], headers: [], auth: { type: 'none' }, body: { type: 'none' } },
+      [legacyRow]
+    )
+    assert.equal(legacyMasked.url, 'x p-secret-99', 'без флага маскирования нет')
+  })
+
   // --- Невалидный JSON не затирается ---
   await check('повреждённый projects.json вызывает CORRUPT_STORAGE и не перезаписывается', async () => {
     const garbage = '{ это не json'
@@ -1479,6 +1514,89 @@ try {
       assert.equal(urlencoded.body.urlencoded[0].value, 'valY')
     })
 
+    await check('maskSecrets заменяет значения secret-переменных на {{ключ}} во всех полях снимка', () => {
+      const vars = [
+        { key: 'token', value: 't-secret-123', enabled: true, secret: true },
+        { key: 'page', value: '2', enabled: true, secret: false }
+      ]
+      const masked = variables.maskSecrets(
+        {
+          url: 'https://api.example.com/t-secret-123?page=2',
+          params: [{ id: 'p1', key: 'page', value: '2', enabled: true }],
+          headers: [{ id: 'h1', key: 'Authorization', value: 'Bearer t-secret-123', enabled: true }],
+          auth: { type: 'apikey', key: 'X-Key', value: 't-secret-123', placement: 'header' },
+          body: { type: 'json', json: '{"token":"t-secret-123","page":"2"}' }
+        },
+        vars
+      )
+      assert.equal(masked.url, 'https://api.example.com/{{token}}?page=2')
+      assert.equal(masked.headers[0].value, 'Bearer {{token}}')
+      assert.equal(masked.auth.value, '{{token}}')
+      assert.equal(masked.body.json, '{"token":"{{token}}","page":"2"}', 'не-secret значение не тронуто')
+
+      const formMasked = variables.maskSecrets(
+        {
+          url: 'http://x',
+          params: [],
+          headers: [],
+          auth: { type: 'none' },
+          body: {
+            type: 'form-data',
+            form: [{ id: 'f1', key: 'password', value: 'p-secret-99', enabled: true }]
+          }
+        },
+        [{ key: 'password', value: 'p-secret-99', enabled: true, secret: true }]
+      )
+      assert.equal(formMasked.body.form[0].value, '{{password}}')
+
+      const urlencodedMasked = variables.maskSecrets(
+        {
+          url: 'http://x',
+          params: [],
+          headers: [],
+          auth: { type: 'none' },
+          body: { type: 'urlencoded', urlencoded: [{ id: 'u1', key: 'pw', value: 'p-secret-99', enabled: true }] }
+        },
+        [{ key: 'pw', value: 'p-secret-99', enabled: false, secret: true }]
+      )
+      assert.equal(urlencodedMasked.body.urlencoded[0].value, '{{pw}}', 'выключенный секрет маскируется')
+    })
+
+    await check('maskSecrets: короткое и пустое значения, без секретов снимок как есть, longest-first', () => {
+      const shortMasked = variables.maskSecrets(
+        { url: 'http://x?a1=1', params: [], headers: [], auth: { type: 'none' }, body: { type: 'none' } },
+        [{ key: 'pin', value: 'a1', enabled: true, secret: true }]
+      )
+      assert.equal(shortMasked.url, 'http://x?a1=1', 'короткое значение не маскируется (порог 4)')
+
+      const emptyMasked = variables.maskSecrets(
+        { url: 'http://x', params: [], headers: [], auth: { type: 'none' }, body: { type: 'none' } },
+        [{ key: 'empty', value: '', enabled: true, secret: true }]
+      )
+      assert.equal(emptyMasked.url, 'http://x', 'пустое значение не маскируется')
+
+      const snapshot = { url: 'http://x', params: [], headers: [], auth: { type: 'none' }, body: { type: 'none' } }
+      const noneMasked = variables.maskSecrets(snapshot, [
+        { key: 'a', value: 'обычное-значение', enabled: true, secret: false }
+      ])
+      assert.equal(noneMasked, snapshot, 'без секретов возвращается тот же снимок')
+
+      const overlap = variables.maskSecrets(
+        { url: 'http://x/super-secret-token', params: [], headers: [], auth: { type: 'none' }, body: { type: 'none' } },
+        [
+          { key: 'token', value: 'secret-token', enabled: true, secret: true },
+          { key: 'full', value: 'super-secret-token', enabled: true, secret: true }
+        ]
+      )
+      assert.equal(overlap.url, 'http://x/{{full}}', 'более длинный секрет выигрывает')
+
+      const unresolved = variables.maskSecrets(
+        { url: '{{baseUrl}}/echo', params: [], headers: [], auth: { type: 'none' }, body: { type: 'none' } },
+        [{ key: 'token', value: 't-secret-123', enabled: true, secret: true }]
+      )
+      assert.equal(unresolved.url, '{{baseUrl}}/echo', 'плейсхолдеры остаются литеральными')
+    })
+
     // --- curl: парсер (lib/curl.js) ---
 
     await check('parseCurl: типичная команда -X/-H/-d json', () => {
@@ -1728,6 +1846,34 @@ try {
       assert.equal(parsed.auth.password, 'pass word')
     })
 
+    await check('Экспорт поверх maskSecrets: curl и сниппеты показывают {{ключ}} вместо секрета', () => {
+      const vars = [
+        { key: 'token', value: 't-secret-123', enabled: true, secret: true },
+        { key: 'page', value: '2', enabled: true, secret: false }
+      ]
+      const snapshot = variables.maskSecrets(
+        {
+          name: 'Demo',
+          method: 'POST',
+          url: 'https://api.example.com/login',
+          params: [{ id: 'p1', key: 'page', value: '2', enabled: true }],
+          headers: [{ id: 'h1', key: 'Authorization', value: 'Bearer t-secret-123', enabled: true }],
+          body: { type: 'json', json: '{"token":"t-secret-123","page":"2"}', form: [], urlencoded: [], text: '' },
+          auth: { type: 'none' },
+          sslVerify: true
+        },
+        vars
+      )
+      const command = curl.generateCurl(snapshot)
+      assert.ok(command.includes('{{token}}'), 'curl содержит плейсхолдер')
+      assert.ok(!command.includes('t-secret-123'), 'curl не содержит литерального секрета')
+      for (const lang of snippets.SNIPPET_LANGS) {
+        const code = snippets.generateSnippet(snapshot, lang.value)
+        assert.ok(code.includes('{{token}}'), `${lang.label}: плейсхолдер на месте`)
+        assert.ok(!code.includes('t-secret-123'), `${lang.label}: литерального секрета нет`)
+      }
+    })
+
     // --- Hurl-экспорт (lib/hurl.js) ---
 
     const FIXTURE_HURL_REQUESTS = [
@@ -1829,6 +1975,30 @@ try {
 
     // Characterize: точный вывод файла на одном entry — порядок строк entry стабилен
     // (шапка → # имя → МЕТОД URL → тело → [Headers] → [BasicAuth] → [Options]).
+    await check('Hurl-экспорт поверх maskSecrets: секрет в [Headers] → {{ключ}}, литерала нет', () => {
+      const snapshot = variables.maskSecrets(
+        {
+          id: 'r1',
+          name: 'Вход',
+          method: 'POST',
+          url: 'https://api.example.com/login',
+          params: [],
+          headers: [
+            { id: 'h1', key: 'X-Api-Key', value: 'k-secret-4567', enabled: true },
+            { id: 'h2', key: 'Accept', value: 'application/json', enabled: true }
+          ],
+          body: { type: 'none', json: '', text: '', form: [], urlencoded: [] },
+          auth: { type: 'none' },
+          sslVerify: true
+        },
+        [{ key: 'apiKey', value: 'k-secret-4567', enabled: true, secret: true }]
+      )
+      const file = hurl.generateHurlFile({ name: 'Demo', requests: [snapshot] })
+      assert.ok(file.includes('X-Api-Key: {{apiKey}}'), 'секция [Headers] с плейсхолдером')
+      assert.ok(!file.includes('k-secret-4567'), 'литерального секрета в файле нет')
+      assert.ok(file.includes('Accept: application/json'), 'не-secret заголовок не тронут')
+    })
+
     await check('generateHurlFile: characterize — точный вывод файла на одном entry', () => {
       const snapshot = { id: 'r1', name: 'Вход', method: 'POST', url: '{{baseUrl}}/users',
         params: [{ id: 'p1', key: 'page', value: '2', enabled: true }],
@@ -2462,6 +2632,32 @@ try {
         assert.equal(out.ok, true)
         assert.equal(out.data.method, 'POST')
         assert.equal(out.data.url, 'https://x.dev/p')
+      })
+
+      await check('export_curl маскирует секреты активного окружения проекта', async () => {
+        const project = (await storage.listProjects())[0]
+        await storage.saveEnvironment(project.id, {
+          id: 'env-mcp-secret',
+          name: 'Secrets',
+          variables: [{ key: 'apiKey', value: 'k-secret-4567', enabled: true, secret: true }]
+        })
+        await storage.setActiveEnvironment(project.id, 'env-mcp-secret')
+        let out = await mcpTool('create_request', {
+          projectId: project.id,
+          request: {
+            name: 'CurlSecret',
+            method: 'GET',
+            url: 'https://api.example.com/data',
+            headers: [{ key: 'X-Api-Key', value: 'k-secret-4567', enabled: true }]
+          }
+        })
+        const secretId = out.data.find((r) => r.name === 'CurlSecret').id
+        out = await mcpTool('export_curl', { projectId: project.id, requestId: secretId })
+        assert.ok(out.data.includes('{{apiKey}}'), 'экспорт содержит плейсхолдер')
+        assert.ok(!out.data.includes('k-secret-4567'), 'литерального секрета в команде нет')
+        await storage.setActiveEnvironment(project.id, null)
+        out = await mcpTool('export_curl', { projectId: project.id, requestId: secretId })
+        assert.ok(out.data.includes('k-secret-4567'), 'без активного окружения литерал остаётся')
       })
     } finally {
       echo.closeAllConnections()
